@@ -464,6 +464,7 @@ namespace utopia {
         void run() {
             UTOPIA_RUN_TEST(MPRGP_DD);
             UTOPIA_RUN_TEST(MPRGP_diagonal_scaling);
+            UTOPIA_RUN_TEST(MPRGP_boundary_values);
             UTOPIA_RUN_TEST(BDD_skeleton);
             UTOPIA_RUN_TEST(BDD_optimality);
             UTOPIA_RUN_TEST(poly_qp);
@@ -575,6 +576,30 @@ namespace utopia {
             }
 
             utopia_test_assert(iterations[1] < iterations[0]);
+        }
+
+        /// The matrix is not symmetric because the boundary conditions are imposed only on the rows
+        void MPRGP_boundary_values() {
+            Matrix A;
+            Vector b, upper_bound;
+            create_diffusion_2D(40, 1., A, b, upper_bound);
+
+            for (bool scaling : {false, true}) {
+                auto params = param_list(param("use_diagonal_scaling", scaling),
+                                         param("atol", 1e-11),
+                                         param("rtol", 1e-30),
+                                         param("stol", 1e-30),
+                                         param("max_it", 10000));
+
+                MPRGP<Matrix, Vector> solver;
+                solver.read(params);
+                solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
+
+                Vector x(layout(b), 0.);
+                utopia_test_assert(solver.solve(A, b, x));
+                utopia_test_assert(solver.solution_status().iterates < 10000);
+                check_optimality(A, b, upper_bound, x, 1e-10);
+            }
         }
 
         void BDD_skeleton() {

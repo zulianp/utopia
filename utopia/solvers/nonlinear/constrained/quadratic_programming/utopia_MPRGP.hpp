@@ -2,6 +2,7 @@
 #define UTOPIA_CONSTRAINT_QP_MPRGP
 
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <string>
 #include "utopia_Algorithms.hpp"
@@ -27,6 +28,11 @@ namespace utopia {
      *    direction is built from z = P M^{-1} P phi, where phi is the free gradient and P drops the active
      *    components. If M is symmetric positive definite the conjugacy is preserved, the iterates stay feasible, and
      *    the stopping criterion does not change (it is always based on the projected gradient).
+     *
+     * Boundary conditions are typically imposed by changing only the rows of the matrix, which is then not symmetric.
+     * When the matrix is available (solve with a matrix, or update and apply), the values of these dofs are set in the
+     * initial guess. Their gradient is zero in all iterations, hence only the symmetric part of the matrix is used.
+     * This is not possible in the matrix-free case, where the operator has to be symmetric.
      */
     template <class Matrix, class Vector>
     class MPRGP : public OperatorBasedQPSolver<Matrix, Vector> {
@@ -85,6 +91,18 @@ namespace utopia {
                 preconditioner->update(op);
                 set_face_preconditioner(preconditioner);
             }
+
+            find_constrained_rows(*op);
+        }
+
+        bool solve(const Matrix &A, const Vector &rhs, Vector &x) override {
+            update(make_ref(A));
+            return apply(rhs, x);
+        }
+
+        bool apply(const Vector &rhs, Vector &x) override {
+            set_constrained_values(rhs, x);
+            return Super::apply(rhs, x);
         }
 
         void update(const Operator<Vector> &A) override {
@@ -301,6 +319,45 @@ namespace utopia {
             return converged;
         }
 
+        /// The constrained rows have only the diagonal entry
+        void find_constrained_rows(const Matrix &A) {
+            UTOPIA_TRACE_SCOPE("MPRGP::find_constrained_rows");
+
+            const Scalar off_diag_tol = std::numeric_limits<Scalar>::epsilon();
+
+            n_off_diag.zeros(row_layout(A));
+            matrix_diag.zeros(row_layout(A));
+            A.build_diag(matrix_diag);
+
+            auto d_n_off_diag = view_device(n_off_diag);
+
+            A.read(UTOPIA_LAMBDA(const SizeType &i, const SizeType &j, const Scalar &value) {
+                if (i != j && device::abs(value) > off_diag_tol) {
+                    d_n_off_diag.atomic_add(i, 1.);
+                }
+            });
+        }
+
+        void set_constrained_values(const Vector &rhs, Vector &x) const {
+            if (empty(x)) {
+                x.zeros(layout(rhs));
+            }
+
+            auto d_n_off_diag = const_local_view_device(n_off_diag);
+            auto d_diag = const_local_view_device(matrix_diag);
+            auto d_rhs = const_local_view_device(rhs);
+            auto d_x = local_view_device(x);
+
+            parallel_for(
+                local_range_device(x), UTOPIA_LAMBDA(const SizeType i) {
+                    const Scalar di = d_diag.get(i);
+
+                    if (d_n_off_diag.get(i) == 0. && di != 0.) {
+                        d_x.set(i, d_rhs.get(i) / di);
+                    }
+                });
+        }
+
         void set_eig_comp_tol(const Scalar &eps_eig_est) { eps_eig_est_ = eps_eig_est; }
 
         void get_fi(const Vector &x, const Vector &g, const Vector &lb, const Vector &ub, Vector &fi) const {
@@ -471,6 +528,9 @@ namespace utopia {
 
     private:
         Vector fi, beta, p, z, Ap, Abeta, Ax, g, help_f1, help_f2;
+
+        // Description of the rows with linear constraints
+        Vector n_off_diag, matrix_diag;
 
         Scalar eps_eig_est_;
         SizeType power_method_max_it_;
