@@ -196,9 +196,12 @@ namespace utopia {
             }
 
             if (verbose) {
+                // One line for all processes: printing one after the other is slow with many processes
+                const SizeType n_interface_global = mat.comm().sum(SizeType(n_interface));
+
                 std::stringstream ss;
-                ss << num_blocks << " blocks (" << n_interface << "/" << n_rows << ")\n";
-                mat.comm().synched_print(ss.str(), utopia::out().stream());
+                ss << num_blocks << " blocks per process (" << n_interface_global << "/" << mat.rows() << ")\n";
+                mat.comm().root_print(ss.str(), utopia::out().stream());
             }
 
             UTOPIA_TRACE_REGION_END("BDDOperator::extend_skeleton_with_local_blocks");
