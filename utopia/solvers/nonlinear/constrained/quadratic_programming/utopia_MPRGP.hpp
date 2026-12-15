@@ -251,16 +251,17 @@ namespace utopia {
 
                         this->get_fi(x, g, *lb, *ub, fi);
 
-                        help_f1 = x - (alpha_bar * fi);
-                        this->project(help_f1, *lb, *ub, x);
-
                         if (rprecond) {
+                            help_f1 = x - (alpha_bar * fi);
+                            this->project(help_f1, *lb, *ub, x);
+
                             // Preconditioning 2.1c)
                             preconditioner->apply(rhs, x);
+                            A.apply(x, Ax);
+                            g = Ax - rhs;
+                        } else {
+                            projected_gradient_step(A, *lb, *ub, x, alpha_bar);
                         }
-
-                        A.apply(x, Ax);
-                        g = Ax - rhs;
                     }
                 } else {
                     // Proportioning step
@@ -473,6 +474,49 @@ namespace utopia {
         }
 
     private:
+        /**
+         * x_new = P(x - alpha * fi), and g is updated accordingly.
+         *
+         * The power method provides a lower bound of the largest eigenvalue, hence alpha might be too long, and the
+         * iteration diverges. The Rayleigh quotient of each step s = x_new - x is also a lower bound, which is used for
+         * improving alpha. If the energy increases the step is repeated. This can only happen with
+         * alpha > 2 / rayleigh_quotient, hence alpha becomes shorter each time.
+         *
+         * Uses help_f1, help_f2, and Ax as buffers.
+         */
+        void projected_gradient_step(const Operator<Vector> &A,
+                                     const Vector &lb,
+                                     const Vector &ub,
+                                     Vector &x,
+                                     Scalar &alpha) {
+            const Scalar safety_factor = 1.95;
+
+            help_f2 = x;
+
+            while (true) {
+                help_f1 = help_f2 - (alpha * fi);
+                this->project(help_f1, lb, ub, x);
+
+                help_f1 = x - help_f2;
+                A.apply(help_f1, Ax);
+
+                Scalar s_s, s_As, g_s;
+                dots(help_f1, help_f1, s_s, help_f1, Ax, s_As, g, help_f1, g_s);
+
+                // Change of the energy. It is computed from the step to avoid cancellation.
+                const bool decreased = g_s + 0.5 * s_As <= 0;
+
+                if (s_As * alpha > safety_factor * s_s) {
+                    alpha = safety_factor * s_s / s_As;
+                }
+
+                // The negation handles also NaN
+                if (decreased || !(s_s > 0) || !(s_As > 0)) break;
+            }
+
+            g += Ax;
+        }
+
         Scalar power_method(const Operator<Vector> &A) {
             UTOPIA_TRACE_SCOPE("MPRGP::power_method");
 

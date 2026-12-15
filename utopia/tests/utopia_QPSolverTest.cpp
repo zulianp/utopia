@@ -466,6 +466,7 @@ namespace utopia {
             UTOPIA_RUN_TEST(MPRGP_DD);
             UTOPIA_RUN_TEST(MPRGP_diagonal_scaling);
             UTOPIA_RUN_TEST(MPRGP_boundary_values);
+            UTOPIA_RUN_TEST(MPRGP_inaccurate_eigenvalue);
             UTOPIA_RUN_TEST(MPRGP_multigrid);
             UTOPIA_RUN_TEST(BDD_multigrid_options);
             UTOPIA_RUN_TEST(BDD_skeleton);
@@ -595,6 +596,31 @@ namespace utopia {
                                          param("max_it", 10000));
 
                 MPRGP<Matrix, Vector> solver;
+                solver.read(params);
+                solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
+
+                Vector x(layout(b), 0.);
+                utopia_test_assert(solver.solve(A, b, x));
+                utopia_test_assert(solver.solution_status().iterates < 10000);
+                check_optimality(A, b, upper_bound, x, 1e-10);
+            }
+        }
+
+        // The solver has to converge also if the largest eigenvalue is underestimated
+        void MPRGP_inaccurate_eigenvalue() {
+            Matrix A;
+            Vector b, upper_bound;
+            create_diffusion_2D(40, 0., A, b, upper_bound);
+
+            for (bool scaling : {false, true}) {
+                MPRGP<Matrix, Vector> solver;
+                auto params = param_list(param("use_diagonal_scaling", scaling),
+                                         param("eig_comp_tol", 1e30),
+                                         param("power_method_max_it", 0),
+                                         param("atol", 1e-11),
+                                         param("rtol", 1e-30),
+                                         param("stol", 1e-30),
+                                         param("max_it", 10000));
                 solver.read(params);
                 solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
 
