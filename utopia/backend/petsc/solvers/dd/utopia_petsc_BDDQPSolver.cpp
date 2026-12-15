@@ -13,6 +13,7 @@
 
 #include "utopia_petsc_BDDOperator.hpp"
 #include "utopia_petsc_Factorization.hpp"
+#include "utopia_petsc_SkeletonMultigrid.hpp"
 
 #include "utopia_DeviceView.hpp"
 
@@ -126,6 +127,12 @@ namespace utopia {
             }
 
             ok = impl_->solver->solve(impl_->op, impl_->op.righthand_side(), x_G);
+
+            auto mprgp = std::dynamic_pointer_cast<MPRGP<Matrix, Vector>>(impl_->solver);
+            if (mprgp) {
+                auto multigrid = std::dynamic_pointer_cast<SkeletonMultigrid>(mprgp->face_preconditioner());
+                if (multigrid) multigrid->report_iterations(mprgp->solution_status().iterates);
+            }
 
             impl_->op.finalize(x_G, x);
         }

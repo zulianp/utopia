@@ -31,6 +31,7 @@
 #include "utopia_petsc_BDDOperator.hpp"
 #include "utopia_petsc_BDDQPSolver.hpp"
 #include "utopia_petsc_Matrix_impl.hpp"
+#include "utopia_petsc_MultigridMPRGP.hpp"
 #include "utopia_petsc_Vector_impl.hpp"
 #endif  // UTOPIA_ENABLE_PETSC
 
@@ -465,6 +466,8 @@ namespace utopia {
             UTOPIA_RUN_TEST(MPRGP_DD);
             UTOPIA_RUN_TEST(MPRGP_diagonal_scaling);
             UTOPIA_RUN_TEST(MPRGP_boundary_values);
+            UTOPIA_RUN_TEST(MPRGP_multigrid);
+            UTOPIA_RUN_TEST(BDD_multigrid_options);
             UTOPIA_RUN_TEST(BDD_skeleton);
             UTOPIA_RUN_TEST(BDD_optimality);
             UTOPIA_RUN_TEST(poly_qp);
@@ -602,6 +605,40 @@ namespace utopia {
             }
         }
 
+        void MPRGP_multigrid() {
+            Matrix A;
+            Vector b, upper_bound;
+            create_diffusion_2D(40, 1., A, b, upper_bound);
+
+            auto params = param_list(param("infinity", 100.),
+                                     param("atol", 1e-11),
+                                     param("rtol", 1e-30),
+                                     param("stol", 1e-30),
+                                     param("max_it", 10000));
+
+            auto solve = [&](MPRGP<Matrix, Vector> &solver) -> SizeType {
+                solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
+
+                Vector x(layout(b), 0.);
+                utopia_test_assert(solver.solve(A, b, x));
+                check_optimality(A, b, upper_bound, x, 1e-10);
+                return solver.solution_status().iterates;
+            };
+
+            MPRGP<Matrix, Vector> plain;
+            plain.read(params);
+
+            MultigridMPRGP multigrid;
+            multigrid.read(params);
+
+            // The settings have to be copied
+            std::unique_ptr<MultigridMPRGP> cloned(multigrid.clone());
+
+            const SizeType iterations = solve(multigrid);
+            utopia_test_assert(iterations < solve(plain));
+            utopia_test_assert(iterations == solve(*cloned));
+        }
+
         void BDD_skeleton() {
             Matrix A;
             Vector b, upper_bound;
@@ -682,6 +719,50 @@ namespace utopia {
                     if (verbose && A.comm().rank() == 0) {
                         utopia::out() << "BDD one_sided: " << one_sided << ", " << preconditioner << ": " << iterations
                                       << " iterations\n";
+                    }
+                }
+            }
+        }
+
+        // The multigrid hierarchy and the local blocks are reused for the second matrix
+        void BDD_multigrid_options() {
+            Matrix A;
+            Vector b, upper_bound;
+            create_diffusion_2D(40, 1., A, b, upper_bound);
+
+            Matrix A_2 = 2. * A;
+            Vector b_2 = 2. * b;
+
+            std::vector<int> blocks{0};
+#ifdef UTOPIA_ENABLE_METIS
+            blocks.push_back(3);
+#endif  // UTOPIA_ENABLE_METIS
+
+            for (int num_blocks : blocks) {
+                for (bool one_sided : {false, true}) {
+                    for (std::string finest_level : {"full", "skeleton"}) {
+                        BDDQPSolver<Matrix, Vector> solver(std::make_shared<MPRGP<Matrix, Vector>>());
+                        auto params = param_list(param("infinity", 100.),
+                                                 param("num_blocks", num_blocks),
+                                                 param("one_sided_interface", one_sided),
+                                                 param("use_preconditioner", true),
+                                                 param("preconditioner_type", "multigrid"),
+                                                 param("multigrid", param_list(param("finest_level", finest_level))),
+                                                 param("inner_solver",
+                                                       param_list(param("atol", 1e-11),
+                                                                  param("rtol", 1e-30),
+                                                                  param("stol", 1e-30),
+                                                                  param("max_it", 10000))));
+                        solver.read(params);
+                        solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
+
+                        Vector x(layout(b), 0.);
+                        utopia_test_assert(solver.solve(A, b, x));
+                        check_optimality(A, b, upper_bound, x, 1e-9);
+
+                        x.set(0.);
+                        utopia_test_assert(solver.solve(A_2, b_2, x));
+                        check_optimality(A_2, b_2, upper_bound, x, 1e-9);
                     }
                 }
             }

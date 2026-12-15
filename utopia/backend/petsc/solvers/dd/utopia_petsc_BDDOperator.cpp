@@ -155,11 +155,14 @@ namespace utopia {
             Matrix local_block;
             local_block_view(mat, local_block);
 
-            std::vector<int> partitions(local_block.rows(), -1);
+            // Any partition is valid, hence it is computed only once, even if the matrix changes
+            if (SizeType(partitions.size()) != local_block.rows()) {
+                partitions.resize(local_block.rows());
 
-            if (!decompose(local_block, num_blocks, &partitions[0])) {
-                UTOPIA_TRACE_REGION_END("BDDOperator::extend_skeleton_with_local_blocks");
-                Utopia::Abort("Failed to decompose into blocks");
+                if (!decompose(local_block, num_blocks, &partitions[0])) {
+                    UTOPIA_TRACE_REGION_END("BDDOperator::extend_skeleton_with_local_blocks");
+                    Utopia::Abort("Failed to decompose into blocks");
+                }
             }
 
             auto mat_view = crs_view(local_block);
@@ -167,13 +170,24 @@ namespace utopia {
             int n_rows = mat_view.rows();
             int n_interface = 0;
 
-            for (int r = 0; r < n_rows; ++r) {
-                auto row = mat_view.row(r);
+            // Same rules as for the process interface (see extend_skeleton_one_sided)
+            for (int pass = one_sided_interface ? 0 : 1; pass < 2; ++pass) {
+                for (int r = 0; r < n_rows; ++r) {
+                    if (one_sided_interface && is_skeleton[r]) continue;
 
-                for (int k = 0; k < int(row.length); ++k) {
-                    auto c = row.colidx(k);
+                    auto row = mat_view.row(r);
+                    const int p_r = partitions[r];
 
-                    if (partitions[r] != partitions[c]) {
+                    for (int k = 0; k < int(row.length); ++k) {
+                        const auto c = row.colidx(k);
+                        const int p_c = partitions[c];
+                        if (p_r == p_c) continue;
+
+                        if (one_sided_interface) {
+                            const bool is_mine = (p_r < p_c) == ((p_r + p_c) % 2 == 0);
+                            if (is_skeleton[c] || (pass == 0 && !is_mine)) continue;
+                        }
+
                         ++n_interface;
                         is_skeleton[r] = true;
                         break;
@@ -454,10 +468,11 @@ namespace utopia {
 
         int block_size{1};
         int num_blocks{0};
+        std::vector<int> partitions;
         bool one_sided_interface{true};
 
         std::string preconditioner_type{"inv_diag"};
-        SkeletonMultigrid multigrid;
+        std::shared_ptr<SkeletonMultigrid> multigrid{std::make_shared<SkeletonMultigrid>()};
 
         SchurComplement<Matrix> schur_complement;
     };
@@ -469,10 +484,13 @@ namespace utopia {
         // in.get("debug", impl_->debug);
         in.get("block_size", impl_->block_size);
         // in.get("handle_linear_constraints", impl_->handle_linear_constraints);
+        const int num_blocks = impl_->num_blocks;
         in.get("num_blocks", impl_->num_blocks);
+        if (num_blocks != impl_->num_blocks) impl_->partitions.clear();
+
         in.get("one_sided_interface", impl_->one_sided_interface);
         in.get("schur_complement", impl_->schur_complement);
-        in.get("multigrid", impl_->multigrid);
+        in.get("multigrid", *impl_->multigrid);
     }
 
     template <class Matrix, class Vector>
@@ -564,9 +582,9 @@ namespace utopia {
                 if (impl_->selector[i]) decoupled[i] = true;
             }
 
-            auto multigrid = std::shared_ptr<SkeletonMultigrid>(impl_->multigrid.clone());
-            multigrid->init(*impl_->matrix, impl_->skeleton_dofs, decoupled, impl_->block_size);
-            return multigrid;
+            impl_->multigrid->init(
+                *impl_->matrix, *reduced_matrix(), impl_->skeleton_dofs, decoupled, impl_->block_size);
+            return impl_->multigrid;
         } else {
             if (impl_->verbose) comm().root_print("Using inv(diag(diag(A_GG)) preconditioner");
 

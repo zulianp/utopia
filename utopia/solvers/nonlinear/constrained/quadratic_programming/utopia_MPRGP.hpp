@@ -83,6 +83,8 @@ namespace utopia {
             face_preconditioner_ = preconditioner;
         }
 
+        const std::shared_ptr<Preconditioner<Vector>> &face_preconditioner() const { return face_preconditioner_; }
+
         void update(const std::shared_ptr<const Matrix> &op) override {
             Super::update(op);
 
@@ -325,11 +327,11 @@ namespace utopia {
 
             const Scalar off_diag_tol = std::numeric_limits<Scalar>::epsilon();
 
-            n_off_diag.zeros(row_layout(A));
-            matrix_diag.zeros(row_layout(A));
-            A.build_diag(matrix_diag);
+            n_off_diag_.zeros(row_layout(A));
+            matrix_diag_.zeros(row_layout(A));
+            A.build_diag(matrix_diag_);
 
-            auto d_n_off_diag = view_device(n_off_diag);
+            auto d_n_off_diag = view_device(n_off_diag_);
 
             A.read(UTOPIA_LAMBDA(const SizeType &i, const SizeType &j, const Scalar &value) {
                 if (i != j && device::abs(value) > off_diag_tol) {
@@ -338,13 +340,16 @@ namespace utopia {
             });
         }
 
+        /// Number of nonzero off-diagonal entries in each row of the matrix. It is zero for the constrained rows.
+        const Vector &n_off_diag() const { return n_off_diag_; }
+
         void set_constrained_values(const Vector &rhs, Vector &x) const {
             if (empty(x)) {
                 x.zeros(layout(rhs));
             }
 
-            auto d_n_off_diag = const_local_view_device(n_off_diag);
-            auto d_diag = const_local_view_device(matrix_diag);
+            auto d_n_off_diag = const_local_view_device(n_off_diag_);
+            auto d_diag = const_local_view_device(matrix_diag_);
             auto d_rhs = const_local_view_device(rhs);
             auto d_x = local_view_device(x);
 
@@ -530,7 +535,7 @@ namespace utopia {
         Vector fi, beta, p, z, Ap, Abeta, Ax, g, help_f1, help_f2;
 
         // Description of the rows with linear constraints
-        Vector n_off_diag, matrix_diag;
+        Vector n_off_diag_, matrix_diag_;
 
         Scalar eps_eig_est_;
         SizeType power_method_max_it_;
