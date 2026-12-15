@@ -52,9 +52,11 @@ namespace utopia {
               MATSOLVERSUPERLU_DIST,
 #endif
               // MATSOLVERSTRUMPACK,
-              // MATSOLVERUMFPACK,
-              // MATSOLVERCHOLMOD,
-              // MATSOLVERKLU,
+#ifdef PETSC_HAVE_SUITESPARSE
+              MATSOLVERUMFPACK,
+              MATSOLVERCHOLMOD,
+              MATSOLVERKLU,
+#endif
               // MATSOLVERSPARSEELEMENTAL,
               // MATSOLVERELEMENTAL,
               // MATSOLVERESSL,

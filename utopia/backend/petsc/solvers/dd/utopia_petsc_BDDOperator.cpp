@@ -15,7 +15,9 @@
 
 #include "utopia_petsc_Decompose.hpp"
 #include "utopia_petsc_SchurComplement.hpp"
+#include "utopia_petsc_SkeletonMultigrid.hpp"
 
+#include <algorithm>
 #include <sstream>
 
 namespace utopia {
@@ -35,23 +37,113 @@ namespace utopia {
                 // Empty skeleton
                 std::fill(std::begin(is_skeleton), std::end(is_skeleton), false);
             }
+        }
 
-            // Add DD dofs to the skeleton
+        void extend_skeleton_with_process_interface(const Matrix &mat) {
+            if (mat.comm().size() == 1) return;
+
+            UTOPIA_TRACE_SCOPE("BDDOperator::extend_skeleton_with_process_interface");
+
+            if (one_sided_interface && extend_skeleton_one_sided(mat)) return;
+
+            // All the dofs connected to other processes are in the skeleton
             auto rr = mat.row_range();
 
-            IndexSet min_idx(local_rows, mat.rows());
-            IndexSet max_idx(local_rows, 0);
-
             mat.read([&](const SizeType i, const SizeType j, const Scalar) {
-                min_idx[i - rr.begin()] = std::min(SizeType(min_idx[i - rr.begin()]), j);
-                max_idx[i - rr.begin()] = std::max(SizeType(max_idx[i - rr.begin()]), j);
-            });
-
-            for (SizeType i = 0; i < local_rows; ++i) {
-                if (!rr.inside(min_idx[i]) || !rr.inside(max_idx[i])) {
-                    is_skeleton[i] = true;
+                if (!rr.inside(j)) {
+                    is_skeleton[i - rr.begin()] = true;
                 }
+            });
+        }
+
+        /**
+         * To decouple the interior of the subdomains it is enough that, for each pair of connected dofs owned by two
+         * different processes, one of the two dofs is in the skeleton. For each pair of processes only one of the two
+         * contributes, which almost halves the size of the skeleton with respect to taking both sides.
+         *
+         * @return false if the matrix format is not supported
+         */
+        bool extend_skeleton_one_sided(const Matrix &mat) {
+            PetscBool is_mpiaij = PETSC_FALSE;
+            PetscObjectBaseTypeCompare(reinterpret_cast<PetscObject>(mat.raw_type()), MATMPIAIJ, &is_mpiaij);
+            if (!is_mpiaij) return false;
+
+            Mat diag_block, off_diag_block;
+            const PetscInt *ghosts = nullptr;
+            MatMPIAIJGetSeqAIJ(mat.raw_type(), &diag_block, &off_diag_block, &ghosts);
+
+            PetscInt n_ghosts = 0;
+            MatGetSize(off_diag_block, nullptr, &n_ghosts);
+
+            const int rank = mat.comm().rank();
+            const int size = mat.comm().size();
+
+            const PetscInt *ranges = nullptr;
+            MatGetOwnershipRanges(mat.raw_type(), &ranges);
+
+            // The checkerboard rule distributes the skeleton dofs among the processes
+            std::vector<bool> is_mine(n_ghosts);
+            for (PetscInt k = 0; k < n_ghosts; ++k) {
+                const int owner = std::upper_bound(ranges, ranges + size + 1, ghosts[k]) - ranges - 1;
+                is_mine[k] = (rank < owner) == ((rank + owner) % 2 == 0);
             }
+
+            Vec flags, ghost_flags;
+            VecScatter scatter;
+            IS is_ghosts;
+
+            MatCreateVecs(mat.raw_type(), nullptr, &flags);
+            VecCreateSeq(PETSC_COMM_SELF, n_ghosts, &ghost_flags);
+            ISCreateGeneral(PETSC_COMM_SELF, n_ghosts, ghosts, PETSC_COPY_VALUES, &is_ghosts);
+            VecScatterCreate(flags, is_ghosts, ghost_flags, nullptr, &scatter);
+
+            PetscInt n_rows = 0;
+            const PetscInt *rowptr = nullptr, *colidx = nullptr;
+            const PetscScalar *values = nullptr;
+            PetscBool done = PETSC_FALSE;
+
+            MatGetRowIJ(off_diag_block, 0, PETSC_FALSE, PETSC_FALSE, &n_rows, &rowptr, &colidx, &done);
+            MatSeqAIJGetArrayRead(off_diag_block, &values);
+
+            // First pass:  add the dofs that are assigned to this process
+            // Second pass: add what is left. This happens only if the sparsity pattern is not symmetric.
+            for (int pass = 0; pass < 2 && done; ++pass) {
+                PetscScalar *array = nullptr;
+                VecGetArray(flags, &array);
+                std::copy(is_skeleton.begin(), is_skeleton.end(), array);
+                VecRestoreArray(flags, &array);
+
+                VecScatterBegin(scatter, flags, ghost_flags, INSERT_VALUES, SCATTER_FORWARD);
+                VecScatterEnd(scatter, flags, ghost_flags, INSERT_VALUES, SCATTER_FORWARD);
+
+                const PetscScalar *ghost_array = nullptr;
+                VecGetArrayRead(ghost_flags, &ghost_array);
+
+                for (PetscInt i = 0; i < n_rows; ++i) {
+                    if (is_skeleton[i]) continue;
+
+                    for (PetscInt k = rowptr[i]; k < rowptr[i + 1]; ++k) {
+                        const PetscInt ghost = colidx[k];
+                        const bool connects_interiors = values[k] != 0. && ghost_array[ghost] == 0.;
+
+                        if (connects_interiors && (pass == 1 || is_mine[ghost])) {
+                            is_skeleton[i] = true;
+                            break;
+                        }
+                    }
+                }
+
+                VecRestoreArrayRead(ghost_flags, &ghost_array);
+            }
+
+            MatSeqAIJRestoreArrayRead(off_diag_block, &values);
+            MatRestoreRowIJ(off_diag_block, 0, PETSC_FALSE, PETSC_FALSE, &n_rows, &rowptr, &colidx, &done);
+
+            VecScatterDestroy(&scatter);
+            ISDestroy(&is_ghosts);
+            VecDestroy(&ghost_flags);
+            VecDestroy(&flags);
+            return true;
         }
 
         void extend_skeleton_selection_with_local_decomposition(const Matrix &mat) {
@@ -136,6 +228,9 @@ namespace utopia {
 
             Vector mask(row_layout(mat), 0);
 
+            is_constrained.resize(mat.local_rows());
+            std::fill(std::begin(is_constrained), std::end(is_constrained), false);
+
             {
                 auto mask_view = view_device(mask);
 
@@ -155,6 +250,7 @@ namespace utopia {
                 parallel_for(local_range_device(mask), [&](const SizeType i) {
                     if (mask_view.get(i) == 0) {
                         is_skeleton[i] = true;
+                        is_constrained[i] = true;
                     }
                 });
 
@@ -219,22 +315,109 @@ namespace utopia {
             }
         }
 
-        bool initialize_operator(const Matrix &mat) {
+        void initialize_constraints() {
+            const Scalar *diag_array = nullptr;
+            Vector diag_skeleton;
+            schur_complement.reduced_matrix()->build_diag(diag_skeleton);
+
+            constrained.clear();
+            constrained_diag.clear();
+
+            VecGetArrayRead(diag_skeleton.raw_type(), &diag_array);
+
+            const SizeType offset = matrix->row_range().begin();
+            const SizeType n = skeleton_dofs.size();
+            for (SizeType i = 0; i < n; ++i) {
+                if (is_constrained[skeleton_dofs[i] - offset]) {
+                    constrained.push_back(i);
+                    constrained_diag.push_back(diag_array[i]);
+                }
+            }
+
+            VecRestoreArrayRead(diag_skeleton.raw_type(), &diag_array);
+        }
+
+        bool initialize_operator(const std::shared_ptr<const Matrix> &matrix_ptr) {
+            const Matrix &mat = *matrix_ptr;
+            matrix = matrix_ptr;
+
             init_skeleton_selection(mat);
             extend_skeleton_with_constrained_dofs(mat);
+            extend_skeleton_with_process_interface(mat);
             extend_skeleton_selection_with_local_decomposition(mat);
             fix_skeleton_wrt_block_size(mat);
             initialize_dof_indices(mat);
 
-            return schur_complement.initialize_from_selection(mat, eliminated_dofs);
+            if (!schur_complement.initialize_from_selection(mat, eliminated_dofs)) return false;
+
+            initialize_constraints();
+            return true;
         }
 
         bool initialize_righthand_side(const Vector &rhs) {
-            return schur_complement.apply_righthand_side(rhs, rhs_eliminated, rhs_skeleton);
+            if (!schur_complement.apply_righthand_side(rhs, rhs_eliminated, rhs_skeleton)) return false;
+
+            // The columns of the constrained dofs are moved to the right-hand side
+            x_free.zeros(layout(rhs_skeleton));
+
+            Scalar max_abs_value = 0;
+
+            {
+                auto rhs_view = const_local_view_device(rhs_skeleton);
+                auto x_view = local_view_device(x_free);
+
+                for (std::size_t k = 0; k < constrained.size(); ++k) {
+                    const Scalar value = rhs_view.get(constrained[k]) / constrained_diag[k];
+                    x_view.set(constrained[k], value);
+                    max_abs_value = std::max(max_abs_value, device::abs(value));
+                }
+            }
+
+            if (rhs.comm().max(max_abs_value) == 0) return true;
+
+            Vector lift;
+            if (!schur_complement.apply(x_free, lift)) return false;
+
+            {
+                auto lift_view = local_view_device(lift);
+
+                for (auto i : constrained) {
+                    lift_view.set(i, 0.);
+                }
+            }
+
+            rhs_skeleton -= lift;
+            return true;
         }
 
+        /**
+         * The boundary conditions are typically imposed by changing only the rows of the matrix, which is then not
+         * symmetric. Here the operator is applied as if both rows and columns of the constrained dofs were eliminated,
+         * otherwise the methods based on conjugate directions might stagnate.
+         */
         bool apply(const Vector &x_skeleton, Vector &y_skeleton) const {
-            return schur_complement.apply(x_skeleton, y_skeleton);
+            x_free = x_skeleton;
+
+            {
+                auto x_view = local_view_device(x_free);
+
+                for (auto i : constrained) {
+                    x_view.set(i, 0.);
+                }
+            }
+
+            if (!schur_complement.apply(x_free, y_skeleton)) return false;
+
+            {
+                auto x_view = const_local_view_device(x_skeleton);
+                auto y_view = local_view_device(y_skeleton);
+
+                for (std::size_t k = 0; k < constrained.size(); ++k) {
+                    y_view.set(constrained[k], constrained_diag[k] * x_view.get(constrained[k]));
+                }
+            }
+
+            return true;
         }
 
         bool finalize(const Vector &x_skeleton, Vector &x) {
@@ -253,14 +436,28 @@ namespace utopia {
         // Internal selector
         Selector is_skeleton;
 
+        // Dofs with linear constraints (rows with only the diagonal entry)
+        Selector is_constrained;
+
+        // Local indices with respect to the skeleton and corresponding diagonal entries
+        std::vector<SizeType> constrained;
+        std::vector<Scalar> constrained_diag;
+
+        // Buffer for skeleton vectors where the constrained dofs are zero
+        mutable Vector x_free;
+
+        std::shared_ptr<const Matrix> matrix;
+
         bool verbose{false};
         // bool debug{false};
         // bool handle_linear_constraints{true};
 
         int block_size{1};
         int num_blocks{0};
+        bool one_sided_interface{true};
 
         std::string preconditioner_type{"inv_diag"};
+        SkeletonMultigrid multigrid;
 
         SchurComplement<Matrix> schur_complement;
     };
@@ -273,7 +470,9 @@ namespace utopia {
         in.get("block_size", impl_->block_size);
         // in.get("handle_linear_constraints", impl_->handle_linear_constraints);
         in.get("num_blocks", impl_->num_blocks);
+        in.get("one_sided_interface", impl_->one_sided_interface);
         in.get("schur_complement", impl_->schur_complement);
+        in.get("multigrid", impl_->multigrid);
     }
 
     template <class Matrix, class Vector>
@@ -299,7 +498,7 @@ namespace utopia {
     template <class Matrix, class Vector>
     bool BDDOperator<Matrix, Vector>::initialize(const std::shared_ptr<const Matrix> &matrix) {
         UTOPIA_TRACE_REGION_BEGIN("BDDOperator::initialize(matrix)");
-        bool ok = impl_->initialize_operator(*matrix);
+        bool ok = impl_->initialize_operator(matrix);
         UTOPIA_TRACE_REGION_END("BDDOperator::initialize(matrix)");
         return ok;
     }
@@ -356,6 +555,18 @@ namespace utopia {
             solver->update(reduced_matrix());
             solver->max_it(1);
             return solver;
+        } else if (impl_->preconditioner_type == "multigrid") {
+            if (impl_->verbose) comm().root_print("Using multigrid(A) preconditioner");
+
+            // Constrained dofs and user selected dofs (e.g., with bounds) are not handled by the multigrid
+            Selector decoupled = impl_->is_constrained;
+            for (std::size_t i = 0; i < impl_->selector.size(); ++i) {
+                if (impl_->selector[i]) decoupled[i] = true;
+            }
+
+            auto multigrid = std::shared_ptr<SkeletonMultigrid>(impl_->multigrid.clone());
+            multigrid->init(*impl_->matrix, impl_->skeleton_dofs, decoupled, impl_->block_size);
+            return multigrid;
         } else {
             if (impl_->verbose) comm().root_print("Using inv(diag(diag(A_GG)) preconditioner");
 

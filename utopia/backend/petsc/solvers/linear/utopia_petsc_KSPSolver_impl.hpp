@@ -107,10 +107,11 @@ namespace utopia {
                 ierr = PCFactorSetMatSolverType(pc, package.c_str());
                 assert(ierr == 0);
 #endif
+            } else if (!package.empty() && mpi_world_rank() == 0) {
+                // Ignoring this silently would hide that a different package is used
+                utopia::err() << "[Warning] KSPSolver: solver package \"" << package
+                              << "\" is not available in this installation and it is ignored\n";
             }
-            // else {
-            //     std::cerr << "Invalid solver package \"" << package << "\"" << std::endl;
-            // }
         }
 
         /**

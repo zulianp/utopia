@@ -463,8 +463,206 @@ namespace utopia {
 
         void run() {
             UTOPIA_RUN_TEST(MPRGP_DD);
+            UTOPIA_RUN_TEST(MPRGP_diagonal_scaling);
+            UTOPIA_RUN_TEST(BDD_skeleton);
+            UTOPIA_RUN_TEST(BDD_optimality);
             UTOPIA_RUN_TEST(poly_qp);
         }
+
+        /**
+         * Diffusion on a n x n grid with jumps in the coefficient. The boundary conditions are imposed by changing only
+         * the rows, hence the matrix is not symmetric. The upper bound is imposed on one half of the domain.
+         */
+        static void create_diffusion_2D(const SizeType n,
+                                        const Scalar boundary_value,
+                                        Matrix &A,
+                                        Vector &b,
+                                        Vector &upper_bound) {
+            auto &&comm = Comm::get_default();
+            const SizeType n_dofs = n * n;
+
+            A.sparse(layout(comm, Traits::decide(), Traits::decide(), n_dofs, n_dofs), 5, 4);
+            b.zeros(row_layout(A));
+            upper_bound.values(row_layout(A), 1000.);
+
+            auto coeff = [n](const SizeType i, const SizeType j) -> Scalar {
+                return ((8 * i) / n + (8 * j) / n) % 2 ? 100. : 1.;
+            };
+
+            auto r = row_range(A);
+            Write<Matrix> w_A(A);
+            Write<Vector> w_b(b), w_ub(upper_bound);
+
+            for (SizeType dof = r.begin(); dof < r.end(); ++dof) {
+                const SizeType i = dof / n;
+                const SizeType j = dof % n;
+
+                if (i == 0 || j == 0 || i == n - 1 || j == n - 1) {
+                    A.set(dof, dof, 1.);
+                    b.set(dof, boundary_value);
+                    continue;
+                }
+
+                const SizeType neighbors[4][2] = {{i - 1, j}, {i + 1, j}, {i, j - 1}, {i, j + 1}};
+
+                Scalar sum = 0;
+                for (auto &nbr : neighbors) {
+                    const Scalar k = 0.5 * (coeff(i, j) + coeff(nbr[0], nbr[1]));
+                    A.set(dof, nbr[0] * n + nbr[1], -k);
+                    sum += k;
+                }
+
+                A.set(dof, dof, sum);
+                b.set(dof, 50. / (n * n));
+
+                if (i > n / 2) {
+                    upper_bound.set(dof, boundary_value + 0.01);
+                }
+            }
+        }
+
+        static void check_optimality(const Matrix &A,
+                                     const Vector &b,
+                                     const Vector &upper_bound,
+                                     const Vector &x,
+                                     const Scalar tol) {
+            Vector r = A * x - b;
+
+            SizeType n_active = 0, n_violations = 0;
+
+            {
+                auto r_view = const_local_view_device(r);
+                auto x_view = const_local_view_device(x);
+                auto ub_view = const_local_view_device(upper_bound);
+
+                for (SizeType i = 0; i < x.local_size(); ++i) {
+                    const Scalar gap = ub_view.get(i) - x_view.get(i);
+                    const bool active = gap < 1e-12;
+
+                    n_active += active;
+                    n_violations += gap < -1e-12;
+                    n_violations += active ? (r_view.get(i) > tol) : (std::abs(r_view.get(i)) > tol);
+                }
+            }
+
+            // The problem is meaningful only if a part of the bounds is active
+            utopia_test_assert(x.comm().sum(n_active) > 0);
+            utopia_test_assert(x.comm().sum(n_violations) == 0);
+        }
+
+        void MPRGP_diagonal_scaling() {
+            Matrix A;
+            Vector b, upper_bound;
+            create_diffusion_2D(40, 0., A, b, upper_bound);
+
+            SizeType iterations[2];
+
+            for (int scaling = 0; scaling < 2; ++scaling) {
+                MPRGP<Matrix, Vector> solver;
+                auto params = param_list(param("use_diagonal_scaling", scaling == 1),
+                                         param("atol", 1e-11),
+                                         param("rtol", 1e-30),
+                                         param("stol", 1e-30),
+                                         param("max_it", 10000));
+                solver.read(params);
+
+                solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
+
+                Vector x(layout(b), 0.);
+                utopia_test_assert(solver.solve(A, b, x));
+                check_optimality(A, b, upper_bound, x, 1e-10);
+                iterations[scaling] = solver.solution_status().iterates;
+            }
+
+            utopia_test_assert(iterations[1] < iterations[0]);
+        }
+
+        void BDD_skeleton() {
+            Matrix A;
+            Vector b, upper_bound;
+            create_diffusion_2D(40, 1., A, b, upper_bound);
+
+            SizeType size[2];
+
+            for (int one_sided = 0; one_sided < 2; ++one_sided) {
+                BDDOperator<Matrix, Vector> op;
+                auto params = param_list(param("one_sided_interface", one_sided == 1));
+                op.read(params);
+
+                utopia_test_assert(op.initialize(make_ref(A)));
+                utopia_test_assert(op.initialize(make_ref(b)));
+                size[one_sided] = op.size().get(0);
+
+                // The operator is symmetric even if the matrix is not
+                Vector v(op.vector_layout(), 0.), w, S_v, S_w;
+                {
+                    auto v_view = view_device(v);
+                    parallel_for(
+                        range_device(v), UTOPIA_LAMBDA(const SizeType i) { v_view.set(i, (i * 7919) % 101 - 50.); });
+                }
+
+                w = op.righthand_side();
+                op.apply(v, S_v);
+                op.apply(w, S_w);
+
+                const Scalar w_S_v = dot(w, S_v);
+                const Scalar v_S_w = dot(v, S_w);
+                const Scalar scale = norm2(v) * norm2(S_w);
+                utopia_test_assert(std::abs(w_S_v - v_S_w) < 1e-12 * scale);
+            }
+
+            if (A.comm().size() == 1) {
+                utopia_test_assert(size[0] == size[1]);
+            } else {
+                utopia_test_assert(size[1] < size[0]);
+            }
+        }
+
+        void BDD_optimality() {
+            Matrix A;
+            Vector b, upper_bound;
+            create_diffusion_2D(40, 1., A, b, upper_bound);
+
+            for (bool one_sided : {false, true}) {
+                SizeType iterations_without = 0;
+
+                for (std::string preconditioner : {"none", "inv_diag", "multigrid"}) {
+                    auto inner_solver = std::make_shared<MPRGP<Matrix, Vector>>();
+                    BDDQPSolver<Matrix, Vector> solver(inner_solver);
+                    auto params = param_list(param("infinity", 100.),
+                                             param("one_sided_interface", one_sided),
+                                             param("use_preconditioner", preconditioner != "none"),
+                                             param("preconditioner_type", preconditioner),
+                                             param("inner_solver",
+                                                   param_list(param("atol", 1e-11),
+                                                              param("rtol", 1e-30),
+                                                              param("stol", 1e-30),
+                                                              param("max_it", 10000))));
+                    solver.read(params);
+
+                    solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
+
+                    Vector x(layout(b), 0.);
+                    utopia_test_assert(solver.solve(A, b, x));
+                    check_optimality(A, b, upper_bound, x, 1e-9);
+
+                    const SizeType iterations = inner_solver->solution_status().iterates;
+
+                    if (preconditioner == "none") {
+                        iterations_without = iterations;
+                    } else {
+                        utopia_test_assert(iterations < iterations_without);
+                    }
+
+                    if (verbose && A.comm().rank() == 0) {
+                        utopia::out() << "BDD one_sided: " << one_sided << ", " << preconditioner << ": " << iterations
+                                      << " iterations\n";
+                    }
+                }
+            }
+        }
+
+        bool verbose{Utopia::instance().verbose()};
 
         void MPRGP_DD() {
             auto &&comm = Comm::get_default();
@@ -787,7 +985,6 @@ namespace utopia {
 
     static void qp_solver() {
 #ifdef UTOPIA_ENABLE_PETSC
-        PQPSolverTest<PetscMatrix, PetscVector>().run();
         QPSolverTest<PetscMatrix, PetscVector>().run();
         QPSolverTest<PetscMatrix, PetscVector>().run_GS_QR();
 
@@ -806,4 +1003,10 @@ namespace utopia {
     }
 
     UTOPIA_REGISTER_TEST_FUNCTION(qp_solver);
+
+#ifdef UTOPIA_ENABLE_PETSC
+    static void qp_solver_petsc() { PQPSolverTest<PetscMatrix, PetscVector>().run(); }
+
+    UTOPIA_REGISTER_TEST_FUNCTION(qp_solver_petsc);
+#endif  // UTOPIA_ENABLE_PETSC
 }  // namespace utopia

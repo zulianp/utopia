@@ -76,6 +76,12 @@ namespace utopia {
             }
 
             assert(A_II.comm().size() == 1);
+
+            if (type == PCCHOLESKY) {
+                // A_II is a principal block of a symmetric positive definite matrix
+                MatSetOption(A_II.raw_type(), MAT_SPD, PETSC_TRUE);
+            }
+
             A_II_inv->update(make_ref(A_II));
             UTOPIA_TRACE_REGION_END("SchurComplement::initialize::decomposition");
             return true;
@@ -86,7 +92,7 @@ namespace utopia {
 
             PetscErrorCode err = ISCreateGeneral(matrix.comm().raw_comm(),
                                                  eliminated_dofs.size(),
-                                                 &eliminated_dofs[0],
+                                                 eliminated_dofs.data(),
                                                  PETSC_USE_POINTER,
                                                  &this->is_eliminated);
             if (err != 0) {
@@ -103,7 +109,7 @@ namespace utopia {
             size_t n_free = rr.extent() - eliminated_dofs.size();
 
             PetscInt *free_dofs = nullptr;
-            PetscMalloc1(n_free * sizeof(PetscInt), &free_dofs);
+            PetscMalloc1(n_free, &free_dofs);
 
             PetscInt n = matrix.local_rows();
             PetscInt offset = 0;
@@ -292,8 +298,7 @@ namespace utopia {
     }
 
     bool SchurComplement<PetscMatrix>::apply(const PetscVector &x, PetscVector &y) const {
-        impl_->x_G = x;
-        impl_->temp_I = impl_->A_IG * impl_->x_G;
+        impl_->temp_I = impl_->A_IG * x;
 
         if (empty(impl_->x_I) || !layout(impl_->x_I).same(layout(impl_->temp_I))) {
             impl_->x_I.zeros(layout(impl_->temp_I));
@@ -314,7 +319,7 @@ namespace utopia {
         impl_->temp_I.restore_local_vector(impl_->temp_I_local);
         impl_->x_I.restore_local_vector(impl_->x_I_local);
 
-        y = impl_->A_GG * impl_->x_G;
+        y = impl_->A_GG * x;
         impl_->x_G = impl_->A_GI * impl_->x_I;
         y -= impl_->x_G;
         return true;
