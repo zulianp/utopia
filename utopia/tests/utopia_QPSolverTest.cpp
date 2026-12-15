@@ -738,7 +738,8 @@ namespace utopia {
 
                     if (preconditioner == "none") {
                         iterations_without = iterations;
-                    } else {
+                    } else if (preconditioner == "multigrid") {
+                        // With the diagonal this is not guaranteed, since the expansion steps dominate here
                         utopia_test_assert(iterations < iterations_without);
                     }
 
