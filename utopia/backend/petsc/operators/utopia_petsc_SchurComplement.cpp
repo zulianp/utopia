@@ -6,9 +6,12 @@
 #include "utopia_DeviceView.hpp"
 
 #include "utopia_Instance.hpp"
+#include "utopia_petsc_CholmodSolver.hpp"
 #include "utopia_petsc_Factorization.hpp"
 
 #include "utopia_SolverType.hpp"
+
+#include <sstream>
 
 namespace utopia {
 
@@ -31,6 +34,12 @@ namespace utopia {
 
         std::string solver_package;
         std::string type;
+
+        // Only for CHOLMOD
+        std::string precision{"double"};
+        std::string factorization{"auto"};
+
+        bool verbose{false};
 
         Impl() : solver_package(Factorization_t::default_package()), type("cholesky") {}
 
@@ -71,8 +80,24 @@ namespace utopia {
 
         bool create_A_II_inverse() {
             UTOPIA_TRACE_REGION_BEGIN("SchurComplement::initialize::decomposition");
+            const bool use_cholmod =
+                solver_package == MATSOLVERCHOLMOD && type == PCCHOLESKY && CholmodSolver::is_available();
+
+            if (!use_cholmod && precision != "double") {
+                Utopia::Abort("SchurComplement: precision " + precision + " requires cholesky with cholmod!");
+            }
+
+            std::shared_ptr<CholmodSolver> cholmod;
+
             if (!A_II_inv) {
-                A_II_inv = std::make_shared<Factorization_t>(solver_package, type);
+                if (use_cholmod) {
+                    cholmod = std::make_shared<CholmodSolver>();
+                    cholmod->set_precision(precision);
+                    cholmod->set_factorization(factorization);
+                    A_II_inv = cholmod;
+                } else {
+                    A_II_inv = std::make_shared<Factorization_t>(solver_package, type);
+                }
             }
 
             assert(A_II.comm().size() == 1);
@@ -83,8 +108,29 @@ namespace utopia {
             }
 
             A_II_inv->update(make_ref(A_II));
+
+            if (verbose) {
+                describe_local_problems(cholmod.get());
+            }
+
             UTOPIA_TRACE_REGION_END("SchurComplement::initialize::decomposition");
             return true;
+        }
+
+        /// The slowest process determines the time of the local solves, hence the maximum matters
+        void describe_local_problems(const CholmodSolver *cholmod) const {
+            const Scalar n = A_II.rows();
+            std::stringstream ss;
+            ss << "Eliminated dofs per process: mean " << comm.sum(n) / comm.size() << ", max " << comm.max(n) << "\n";
+
+            if (cholmod) {
+                const Scalar nnz = cholmod->factor_nnz();
+                ss << "Factor entries per process (" << precision << "): mean " << comm.sum(nnz) / comm.size()
+                   << ", max " << comm.max(nnz) << ", supernodal on " << comm.sum(SizeType(cholmod->is_supernodal()))
+                   << " of " << comm.size() << " processes\n";
+            }
+
+            comm.root_print(ss.str(), utopia::out().stream());
         }
 
         bool create_index_sets(const PetscMatrix &matrix, const IndexArray &eliminated_dofs) {
@@ -237,6 +283,9 @@ namespace utopia {
     void SchurComplement<PetscMatrix>::read(Input &in) {
         in.get("solver_package", impl_->solver_package);
         in.get("type", impl_->type);
+        in.get("precision", impl_->precision);
+        in.get("factorization", impl_->factorization);
+        in.get("verbose", impl_->verbose);
     }
 
     SchurComplement<PetscMatrix>::SchurComplement() : impl_(utopia::make_unique<Impl>()) {}

@@ -30,6 +30,7 @@
 #include "utopia_petsc_BDDLinearSolver.hpp"
 #include "utopia_petsc_BDDOperator.hpp"
 #include "utopia_petsc_BDDQPSolver.hpp"
+#include "utopia_petsc_CholmodSolver.hpp"
 #include "utopia_petsc_Matrix_impl.hpp"
 #include "utopia_petsc_MultigridMPRGP.hpp"
 #include "utopia_petsc_Vector_impl.hpp"
@@ -469,6 +470,7 @@ namespace utopia {
             UTOPIA_RUN_TEST(MPRGP_inaccurate_eigenvalue);
             UTOPIA_RUN_TEST(MPRGP_multigrid);
             UTOPIA_RUN_TEST(BDD_multigrid_options);
+            UTOPIA_RUN_TEST(BDD_local_solver_options);
             UTOPIA_RUN_TEST(BDD_skeleton);
             UTOPIA_RUN_TEST(BDD_optimality);
             UTOPIA_RUN_TEST(poly_qp);
@@ -790,6 +792,73 @@ namespace utopia {
                         x.set(0.);
                         utopia_test_assert(solver.solve(A_2, b_2, x));
                         check_optimality(A_2, b_2, upper_bound, x, 1e-9);
+                    }
+                }
+            }
+        }
+
+        // The factorization in single precision perturbs the matrix of the QP. As in the Newton method, the residual is
+        // computed in double precision, hence the sequence of QPs converges to the solution of the original problem.
+        void BDD_local_solver_options() {
+            Matrix A;
+            Vector b, upper_bound;
+            create_diffusion_2D(40, 1., A, b, upper_bound);
+
+            std::vector<int> block_sizes{0};
+#ifdef UTOPIA_ENABLE_METIS
+            block_sizes.push_back(50);
+#endif  // UTOPIA_ENABLE_METIS
+
+            std::vector<std::string> factorizations{"auto"};
+            std::vector<std::string> precisions{"double"};
+
+            if (CholmodSolver::is_available()) {
+                factorizations = {"auto", "simplicial", "supernodal"};
+            }
+
+            if (CholmodSolver::is_single_precision_available()) {
+                precisions.push_back("single");
+            }
+
+            for (int block_size : block_sizes) {
+                for (auto &factorization : factorizations) {
+                    for (auto &precision : precisions) {
+                        auto schur_complement =
+                            param_list(param("precision", precision), param("factorization", factorization));
+
+                        if (CholmodSolver::is_available()) {
+                            schur_complement.set("solver_package", "cholmod");
+                            schur_complement.set("type", "cholesky");
+                        }
+
+                        BDDQPSolver<Matrix, Vector> solver(std::make_shared<MPRGP<Matrix, Vector>>());
+                        auto params = param_list(param("infinity", 100.),
+                                                 param("target_block_size", block_size),
+                                                 param("one_sided_interface", true),
+                                                 param("use_preconditioner", true),
+                                                 param("preconditioner_type", "inv_diag"),
+                                                 param("schur_complement", std::move(schur_complement)),
+                                                 param("inner_solver",
+                                                       param_list(param("atol", 1e-11),
+                                                                  param("rtol", 1e-30),
+                                                                  param("stol", 1e-30),
+                                                                  param("max_it", 10000))));
+                        solver.read(params);
+
+                        Vector x(layout(b), 0.);
+                        const int n_steps = precision == "single" ? 4 : 1;
+
+                        for (int k = 0; k < n_steps; ++k) {
+                            Vector r = b - A * x;
+                            Vector gap = upper_bound - x;
+                            Vector correction(layout(b), 0.);
+
+                            solver.set_box_constraints(make_upper_bound_constraints(make_ref(gap)));
+                            utopia_test_assert(solver.solve(A, r, correction));
+                            x += correction;
+                        }
+
+                        check_optimality(A, b, upper_bound, x, 1e-9);
                     }
                 }
             }

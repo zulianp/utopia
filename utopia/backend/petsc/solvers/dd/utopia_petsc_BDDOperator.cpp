@@ -146,8 +146,73 @@ namespace utopia {
             return true;
         }
 
+#ifdef UTOPIA_ENABLE_METIS
+        /// The same number of blocks for each process
+        bool decompose_all(const Matrix &local_block) {
+            n_blocks = num_blocks;
+            partitions.resize(local_block.rows());
+            return decompose(local_block, n_blocks, &partitions[0]);
+        }
+
+        /**
+         * Blocks of similar size for all processes. The number of dofs that are left in the interior can be very
+         * different for each process, since for each pair of processes only one contributes to the skeleton. Therefore,
+         * only the interior is decomposed, and the number of blocks is chosen according to its size.
+         */
+        bool decompose_interior(const Matrix &local_block) {
+            const SizeType n_rows = local_block.rows();
+
+            std::vector<PetscInt> interior;
+            for (SizeType i = 0; i < n_rows; ++i) {
+                if (!is_skeleton[i]) interior.push_back(i);
+            }
+
+            const SizeType n_interior = interior.size();
+            n_blocks = std::max(SizeType(1), (n_interior + target_block_size / 2) / target_block_size);
+
+            partitions.assign(n_rows, 0);
+            if (n_blocks == 1) return true;
+
+            IS is_interior;
+            ISCreateGeneral(PETSC_COMM_SELF, n_interior, interior.data(), PETSC_USE_POINTER, &is_interior);
+
+            Mat raw_interior_block = nullptr;
+            MatCreateSubMatrix(
+                local_block.raw_type(), is_interior, is_interior, MAT_INITIAL_MATRIX, &raw_interior_block);
+            ISDestroy(&is_interior);
+
+            // Not all processes get here, hence nothing can be created on the communicator of the matrix
+            Matrix interior_block(Communicator::self());
+            interior_block.own(raw_interior_block);
+
+            std::vector<int> interior_partitions(n_interior);
+            if (!decompose(interior_block, n_blocks, &interior_partitions[0])) return false;
+
+            std::fill(partitions.begin(), partitions.end(), -1);
+            for (SizeType i = 0; i < n_interior; ++i) {
+                partitions[interior[i]] = interior_partitions[i];
+            }
+
+            // The other dofs can be part of the interior for the next matrix, e.g., when the contact is lost. They are
+            // added to the block of one of their neighbors.
+            auto mat_view = crs_view(local_block);
+            for (SizeType i = 0; i < n_rows; ++i) {
+                if (partitions[i] >= 0) continue;
+
+                auto row = mat_view.row(i);
+                for (int k = 0; k < int(row.length) && partitions[i] < 0; ++k) {
+                    partitions[i] = partitions[row.colidx(k)];
+                }
+
+                partitions[i] = std::max(partitions[i], 0);
+            }
+
+            return true;
+        }
+#endif  // UTOPIA_ENABLE_METIS
+
         void extend_skeleton_selection_with_local_decomposition(const Matrix &mat) {
-            if (num_blocks == 0) return;
+            if (num_blocks == 0 && target_block_size == 0) return;
 
 #ifdef UTOPIA_ENABLE_METIS
             UTOPIA_TRACE_REGION_BEGIN("BDDOperator::extend_skeleton_with_local_blocks");
@@ -157,9 +222,9 @@ namespace utopia {
 
             // Any partition is valid, hence it is computed only once, even if the matrix changes
             if (SizeType(partitions.size()) != local_block.rows()) {
-                partitions.resize(local_block.rows());
+                const bool ok = target_block_size > 0 ? decompose_interior(local_block) : decompose_all(local_block);
 
-                if (!decompose(local_block, num_blocks, &partitions[0])) {
+                if (!ok) {
                     UTOPIA_TRACE_REGION_END("BDDOperator::extend_skeleton_with_local_blocks");
                     Utopia::Abort("Failed to decompose into blocks");
                 }
@@ -198,9 +263,12 @@ namespace utopia {
             if (verbose) {
                 // One line for all processes: printing one after the other is slow with many processes
                 const SizeType n_interface_global = mat.comm().sum(SizeType(n_interface));
+                const SizeType n_blocks_global = mat.comm().sum(SizeType(n_blocks));
+                const SizeType n_blocks_max = mat.comm().max(SizeType(n_blocks));
 
                 std::stringstream ss;
-                ss << num_blocks << " blocks per process (" << n_interface_global << "/" << mat.rows() << ")\n";
+                ss << n_blocks_global << " blocks, at most " << n_blocks_max << " per process (" << n_interface_global
+                   << "/" << mat.rows() << ")\n";
                 mat.comm().root_print(ss.str(), utopia::out().stream());
             }
 
@@ -471,6 +539,8 @@ namespace utopia {
 
         int block_size{1};
         int num_blocks{0};
+        int target_block_size{0};  // Dofs per block. If positive, it replaces num_blocks
+        int n_blocks{0};           // Number of blocks of this process
         std::vector<int> partitions;
         bool one_sided_interface{true};
 
@@ -489,7 +559,12 @@ namespace utopia {
         // in.get("handle_linear_constraints", impl_->handle_linear_constraints);
         const int num_blocks = impl_->num_blocks;
         in.get("num_blocks", impl_->num_blocks);
-        if (num_blocks != impl_->num_blocks) impl_->partitions.clear();
+        const int target_block_size = impl_->target_block_size;
+        in.get("target_block_size", impl_->target_block_size);
+
+        if (num_blocks != impl_->num_blocks || target_block_size != impl_->target_block_size) {
+            impl_->partitions.clear();
+        }
 
         in.get("one_sided_interface", impl_->one_sided_interface);
         in.get("schur_complement", impl_->schur_complement);
