@@ -15,6 +15,7 @@
 
 #include "utopia_petsc_Decompose.hpp"
 #include "utopia_petsc_SchurComplement.hpp"
+#include "utopia_petsc_SkeletonCoarseSpace.hpp"
 #include "utopia_petsc_SkeletonMultigrid.hpp"
 
 #include <algorithm>
@@ -546,6 +547,8 @@ namespace utopia {
 
         std::string preconditioner_type{"inv_diag"};
         std::shared_ptr<SkeletonMultigrid> multigrid{std::make_shared<SkeletonMultigrid>()};
+        std::shared_ptr<SkeletonCoarseSpace> coarse_space{std::make_shared<SkeletonCoarseSpace>()};
+        std::vector<std::shared_ptr<Vector>> near_null_space;
 
         SchurComplement<Matrix> schur_complement;
     };
@@ -569,6 +572,7 @@ namespace utopia {
         in.get("one_sided_interface", impl_->one_sided_interface);
         in.get("schur_complement", impl_->schur_complement);
         in.get("multigrid", *impl_->multigrid);
+        in.get("coarse_space", *impl_->coarse_space);
     }
 
     template <class Matrix, class Vector>
@@ -635,6 +639,11 @@ namespace utopia {
     }
 
     template <class Matrix, class Vector>
+    void BDDOperator<Matrix, Vector>::set_near_null_space(const std::vector<std::shared_ptr<Vector>> &modes) {
+        impl_->near_null_space = modes;
+    }
+
+    template <class Matrix, class Vector>
     std::shared_ptr<Preconditioner<Vector>> BDDOperator<Matrix, Vector>::create_preconditioner() const {
         if (impl_->preconditioner_type == "inv") {
             if (impl_->verbose) comm().root_print("Using inv(A_GG) preconditioner");
@@ -663,6 +672,39 @@ namespace utopia {
             impl_->multigrid->init(
                 *impl_->matrix, *reduced_matrix(), impl_->skeleton_dofs, decoupled, impl_->block_size);
             return impl_->multigrid;
+        } else if (impl_->preconditioner_type == "coarse") {
+            if (impl_->verbose) comm().root_print("Using inv(diag(A_GG)) with coarse spaces");
+
+            if (impl_->near_null_space.empty()) {
+                Utopia::Abort(
+                    "BDDOperator: preconditioner_type coarse needs the near null space (e.g., rigid_body_modes: true "
+                    "in the nonlinear solver)");
+            }
+
+            auto d = std::make_shared<Vector>();
+            this->diag(*d);
+            *d = 1. / (*d);
+
+            // As for the multigrid, the dofs with bounds get no coarse functions. MPRGP applies the preconditioner to
+            // the free dofs only, which would cut the coarse functions on the active ones.
+            Selector decoupled = impl_->is_constrained;
+            for (std::size_t i = 0; i < impl_->selector.size(); ++i) {
+                if (impl_->selector[i]) decoupled[i] = true;
+            }
+
+            if (impl_->coarse_space->init(*impl_->matrix,
+                                          impl_->schur_complement,
+                                          impl_->skeleton_dofs,
+                                          impl_->is_skeleton,
+                                          decoupled,
+                                          impl_->partitions,
+                                          impl_->near_null_space,
+                                          d)) {
+                return impl_->coarse_space;
+            }
+
+            comm().root_print("BDDOperator: the coarse space failed, using inv(diag(A_GG)) only");
+            return std::make_shared<VectorPreconditioner<Vector>>(d);
         } else {
             if (impl_->verbose) comm().root_print("Using inv(diag(diag(A_GG)) preconditioner");
 

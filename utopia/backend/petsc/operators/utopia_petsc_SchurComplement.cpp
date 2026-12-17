@@ -368,6 +368,159 @@ namespace utopia {
         impl_->A_II_inv = solver;
     }
 
+    bool SchurComplement<PetscMatrix>::galerkin(const PetscMatrix &Z, PetscMatrix &coarse, PetscMatrix *S_Z) const {
+        UTOPIA_TRACE_SCOPE("SchurComplement::galerkin");
+
+        Mat z = Z.raw_type();
+        MPI_Comm comm = PetscObjectComm(reinterpret_cast<PetscObject>(z));
+
+        // W = A_IG Z
+        Mat w = nullptr;
+        if (MatMatMult(impl_->A_IG.raw_type(), z, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &w) != PETSC_SUCCESS) {
+            return false;
+        }
+
+        PetscInt n_interior = 0, n_columns_local = 0, n_columns = 0, row_begin = 0, column_begin = 0,
+                 column_end = 0;
+        MatGetLocalSize(w, &n_interior, &n_columns_local);
+        MatGetSize(w, nullptr, &n_columns);
+        MatGetOwnershipRange(w, &row_begin, nullptr);
+        MatGetOwnershipRangeColumn(z, &column_begin, &column_end);
+
+        // X = inv(A_II) W, one solve for each column of W that is nonzero on the interior of this process.
+        // A_II is block diagonal, hence the solution is zero outside the blocks touched by the column.
+        std::vector<std::vector<std::pair<PetscInt, PetscScalar>>> x_rows(n_interior);
+
+        if (n_interior > 0) {
+            // Local rows with global column indices
+            Mat w_local = nullptr, w_columns = nullptr;
+            PetscBool is_mpiaij = PETSC_FALSE;
+            PetscObjectBaseTypeCompare(reinterpret_cast<PetscObject>(w), MATMPIAIJ, &is_mpiaij);
+            if (is_mpiaij) {
+                MatMPIAIJGetLocalMat(w, MAT_INITIAL_MATRIX, &w_local);
+            } else {
+                PetscObjectReference(reinterpret_cast<PetscObject>(w));
+                w_local = w;
+            }
+
+            MatTranspose(w_local, MAT_INITIAL_MATRIX, &w_columns);
+
+            PetscInt n = 0;
+            const PetscInt *ia = nullptr, *ja = nullptr;
+            PetscBool done = PETSC_FALSE;
+            const PetscScalar *values = nullptr;
+            MatGetRowIJ(w_columns, 0, PETSC_FALSE, PETSC_FALSE, &n, &ia, &ja, &done);
+            MatSeqAIJGetArrayRead(w_columns, &values);
+
+            PetscVector rhs, sol;
+            rhs.zeros(serial_layout(n_interior));
+            sol.zeros(serial_layout(n_interior));
+
+            for (PetscInt c = 0; c < n && done; ++c) {
+                if (ia[c + 1] == ia[c]) continue;
+
+                PetscScalar *rhs_array = nullptr;
+                VecGetArray(rhs.raw_type(), &rhs_array);
+                for (PetscInt k = ia[c]; k < ia[c + 1]; ++k) rhs_array[ja[k]] = values[k];
+                VecRestoreArray(rhs.raw_type(), &rhs_array);
+
+                sol.set(0.);
+                impl_->A_II_inv->apply(rhs, sol);
+
+                const PetscScalar *sol_array = nullptr;
+                VecGetArrayRead(sol.raw_type(), &sol_array);
+                for (PetscInt i = 0; i < n_interior; ++i) {
+                    if (sol_array[i] != 0.) x_rows[i].emplace_back(c, sol_array[i]);
+                }
+                VecRestoreArrayRead(sol.raw_type(), &sol_array);
+
+                VecGetArray(rhs.raw_type(), &rhs_array);
+                for (PetscInt k = ia[c]; k < ia[c + 1]; ++k) rhs_array[ja[k]] = 0.;
+                VecRestoreArray(rhs.raw_type(), &rhs_array);
+            }
+
+            MatSeqAIJRestoreArrayRead(w_columns, &values);
+            MatRestoreRowIJ(w_columns, 0, PETSC_FALSE, PETSC_FALSE, &n, &ia, &ja, &done);
+            MatDestroy(&w_columns);
+            MatDestroy(&w_local);
+        }
+
+        std::vector<PetscInt> d_nnz(n_interior, 0), o_nnz(n_interior, 0);
+        for (PetscInt i = 0; i < n_interior; ++i) {
+            for (auto &e : x_rows[i]) {
+                if (e.first >= column_begin && e.first < column_end) {
+                    ++d_nnz[i];
+                } else {
+                    ++o_nnz[i];
+                }
+            }
+        }
+
+        Mat x = nullptr;
+        MatCreate(comm, &x);
+        MatSetSizes(x, n_interior, n_columns_local, PETSC_DETERMINE, n_columns);
+        MatSetType(x, MATAIJ);
+        MatSeqAIJSetPreallocation(x, 0, d_nnz.data());
+        MatMPIAIJSetPreallocation(x, 0, d_nnz.data(), 0, o_nnz.data());
+
+        std::vector<PetscInt> cols;
+        std::vector<PetscScalar> vals;
+        for (PetscInt i = 0; i < n_interior; ++i) {
+            cols.clear();
+            vals.clear();
+            for (auto &e : x_rows[i]) {
+                cols.push_back(e.first);
+                vals.push_back(e.second);
+            }
+
+            const PetscInt row = row_begin + i;
+            MatSetValues(x, 1, &row, PetscInt(cols.size()), cols.data(), vals.data(), INSERT_VALUES);
+        }
+
+        MatAssemblyBegin(x, MAT_FINAL_ASSEMBLY);
+        MatAssemblyEnd(x, MAT_FINAL_ASSEMBLY);
+
+        bool ok = true;
+        Mat product = nullptr, correction = nullptr;
+
+        if (S_Z) {
+            // S Z = A_GG Z - A_GI X, then Z^T (S Z)
+            Mat s_z = nullptr;
+            ok = MatMatMult(impl_->A_GG.raw_type(), z, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &s_z) == PETSC_SUCCESS &&
+                 MatMatMult(impl_->A_GI.raw_type(), x, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &correction) ==
+                     PETSC_SUCCESS;
+
+            if (ok) {
+                MatAXPY(s_z, -1., correction, DIFFERENT_NONZERO_PATTERN);
+                ok = MatTransposeMatMult(z, s_z, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &product) == PETSC_SUCCESS;
+            }
+
+            if (ok) {
+                S_Z->destroy();
+                S_Z->own(s_z);
+            } else {
+                MatDestroy(&s_z);
+            }
+        } else {
+            // Z^T A_GG Z - W^T X, since A_GI = A_IG^T on the dofs without boundary conditions
+            ok = MatPtAP(impl_->A_GG.raw_type(), z, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &product) == PETSC_SUCCESS &&
+                 MatTransposeMatMult(w, x, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &correction) == PETSC_SUCCESS;
+            if (ok) MatAXPY(product, -1., correction, DIFFERENT_NONZERO_PATTERN);
+        }
+
+        if (ok) {
+            coarse.destroy();
+            coarse.own(product);
+        } else if (product) {
+            MatDestroy(&product);
+        }
+
+        MatDestroy(&correction);
+        MatDestroy(&x);
+        MatDestroy(&w);
+        return ok;
+    }
+
     bool SchurComplement<PetscMatrix>::apply(const PetscVector &x, PetscVector &y) const {
         impl_->temp_I = impl_->A_IG * x;
 

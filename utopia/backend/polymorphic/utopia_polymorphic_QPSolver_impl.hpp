@@ -249,6 +249,12 @@ namespace utopia {
     }
 
     template <class Matrix, class Vector>
+    void OmniQPSolver<Matrix, Vector>::set_near_null_space(const std::vector<std::shared_ptr<Vector>> &modes) {
+        assert(impl_);
+        impl_->set_near_null_space(modes);
+    }
+
+    template <class Matrix, class Vector>
     bool OmniQPSolver<Matrix, Vector>::apply(const Vector &rhs, Vector &sol) {
         assert(static_cast<bool>(impl_));
         if (!impl_) return false;

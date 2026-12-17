@@ -37,6 +37,18 @@ namespace utopia {
         void select(const PetscVector &x, PetscVector &x_free) const;
         std::shared_ptr<PetscMatrix> reduced_matrix() const;
 
+        /**
+         * @brief Galerkin product Z^T S Z, e.g., for a coarse space of the skeleton.
+         *
+         * Z has the rows of the skeleton (the layout of reduced_matrix()) and one column per coarse function. It is
+         * computed as Z^T A_GG Z - W^T inv(A_II) W with W = A_IG Z. Each process solves with its interior block once
+         * for each column of W that is nonzero on its interior. The solves use the solver of A_II, hence the product
+         * has the same precision as the operator.
+         *
+         * If S_Z is given, it gets the product S Z = A_GG Z - A_GI inv(A_II) W, and the coarse matrix is Z^T (S Z).
+         */
+        bool galerkin(const PetscMatrix &Z, PetscMatrix &coarse, PetscMatrix *S_Z = nullptr) const;
+
         void set_solver(const std::shared_ptr<LinearSolver<PetscMatrix, PetscVector>> &solver);
 
         void read(Input &in) override;

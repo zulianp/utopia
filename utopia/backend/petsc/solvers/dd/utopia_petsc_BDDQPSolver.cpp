@@ -205,6 +205,11 @@ namespace utopia {
     }
 
     template <class Matrix, class Vector, int Backend>
+    void BDDQPSolver<Matrix, Vector, Backend>::set_near_null_space(const std::vector<std::shared_ptr<Vector>> &modes) {
+        impl_->op.set_near_null_space(modes);
+    }
+
+    template <class Matrix, class Vector, int Backend>
     void BDDQPSolver<Matrix, Vector, Backend>::determine_boolean_selector() {
         UTOPIA_TRACE_REGION_BEGIN("BDDQPSolver::determine_boolean_selector");
 

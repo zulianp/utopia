@@ -30,8 +30,14 @@ namespace utopia {
         virtual bool has_transformation() const = 0;
         virtual void transform(const Vector_t &x, Vector_t &x_constrained) = 0;
         virtual void inverse_transform(const Vector_t &x_constrained, Vector_t &x) = 0;
+
+        /// Transformation of a displacement, the inverse of inverse_transform (transform is for gradients)
+        virtual void transform_displacement(const Vector_t &x, Vector_t &x_constrained) { transform(x, x_constrained); }
         virtual void transform(const Matrix_t &H, Matrix_t &H_constrained) = 0;
         virtual std::shared_ptr<Vector_t> selection() = 0;
+
+        /// Near null space of the hessian (e.g., the rigid body modes), if the function provides it
+        virtual bool near_null_space(std::vector<std::shared_ptr<Vector_t>> & /*modes*/) { return false; }
 
         bool value(const Vector_t & /*point*/, Scalar_t & /*value*/) const override { return false; }
 
@@ -163,6 +169,8 @@ namespace utopia {
             in.get("print_active_set", print_active_set_);
             in.get("damping", damping_);
             in.get("export_sqp_system", export_sqp_system_);
+            // Pass the near null space (e.g., the rigid body modes) to the QP solver, e.g., for coarse spaces
+            in.get("rigid_body_modes", rigid_body_modes_);
         }
 
         void ensure_qp_solver() {
@@ -198,6 +206,11 @@ namespace utopia {
 
             this->init_solver("BoxConstrainedFEFunctionSolver",
                               {" it. ", "|| u_old - u_new ||_2", "|| u_old - u_new ||_A"});
+
+            modes_.clear();
+            if (rigid_body_modes_ && !fun.near_null_space(modes_)) {
+                x.comm().root_print("BoxConstrainedFEFunctionSolver: the function provides no rigid body modes");
+            }
 
             bool first = true;
             int total_iter = 0;
@@ -295,6 +308,31 @@ namespace utopia {
                             sys_num++;
                         }
 
+                        if (!modes_.empty()) {
+                            modes_c_.resize(modes_.size());
+                            Scalar_t max_error = 0;
+                            for (std::size_t m = 0; m < modes_.size(); ++m) {
+                                if (!modes_c_[m]) modes_c_[m] = std::make_shared<Vector_t>();
+                                fun.transform_displacement(*modes_[m], *modes_c_[m]);
+
+                                if (this->verbose() && total_iter == 0) {
+                                    Vector_t back;
+                                    fun.inverse_transform(*modes_c_[m], back);
+                                    back -= *modes_[m];
+                                    const Scalar_t err = norm_infty(back), ref = norm_infty(*modes_[m]);
+                                    max_error = std::max(max_error, err / ref);
+                                }
+                            }
+
+                            if (this->verbose() && total_iter == 0) {
+                                std::stringstream ss;
+                                ss << "Rigid body modes: max relative error of the transformation " << max_error << "\n";
+                                x.comm().root_print(ss.str());
+                            }
+
+                            qp_solver_->set_near_null_space(modes_c_);
+                        }
+
                         qp_solver_converged = qp_solver_->solve(H_c, g_c, increment_c);
 
                         if (damping_ != 1) {
@@ -328,6 +366,8 @@ namespace utopia {
                             H.diag_scale_left(d);
                             g = e_mul(g, d);
                         }
+
+                        if (!modes_.empty()) qp_solver_->set_near_null_space(modes_);
 
                         qp_solver_converged = qp_solver_->solve(H, g, increment);
 
@@ -421,6 +461,8 @@ namespace utopia {
         bool inverse_diagonal_scaling_{false};
         bool print_active_set_{false};
         bool export_sqp_system_{false};
+        bool rigid_body_modes_{false};
+        std::vector<std::shared_ptr<Vector_t>> modes_, modes_c_;
 
         // FIXME move somewhere else
         static void register_fe_solvers() {

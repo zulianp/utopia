@@ -30,6 +30,7 @@
 #include "utopia_petsc_BDDLinearSolver.hpp"
 #include "utopia_petsc_BDDOperator.hpp"
 #include "utopia_petsc_BDDQPSolver.hpp"
+#include "utopia_petsc_SchurComplement.hpp"
 #include "utopia_petsc_BlockInverseSolver.hpp"
 #include "utopia_petsc_CholmodSolver.hpp"
 #include "utopia_petsc_Matrix_impl.hpp"
@@ -474,6 +475,8 @@ namespace utopia {
             UTOPIA_RUN_TEST(BDD_local_solver_options);
             UTOPIA_RUN_TEST(BDD_skeleton);
             UTOPIA_RUN_TEST(BDD_optimality);
+            UTOPIA_RUN_TEST(Schur_galerkin);
+            UTOPIA_RUN_TEST(BDD_coarse_space);
             UTOPIA_RUN_TEST(poly_qp);
         }
 
@@ -793,6 +796,160 @@ namespace utopia {
                         x.set(0.);
                         utopia_test_assert(solver.solve(A_2, b_2, x));
                         check_optimality(A_2, b_2, upper_bound, x, 1e-9);
+                    }
+                }
+            }
+        }
+
+        // The Galerkin product of the Schur complement against Z^T (S z_j) for each column z_j of Z
+        void Schur_galerkin() {
+            Matrix A;
+            Vector b, upper_bound;
+            create_diffusion_2D(20, 1., A, b, upper_bound);
+
+            // Eliminate the dofs that are not coupled with other processes, so that A_II is local. The dofs with
+            // boundary conditions (rows with the diagonal only) stay in the skeleton, and Z is zero there, as in
+            // BDDOperator.
+            auto rr = A.row_range();
+            std::vector<bool> coupled(A.local_rows(), false), constrained(A.local_rows(), true);
+            A.read([&](const SizeType i, const SizeType j, const Scalar value) {
+                if (!rr.inside(j)) coupled[i - rr.begin()] = true;
+                if (i != j && value != 0.) constrained[i - rr.begin()] = false;
+            });
+
+            IndexArray eliminated;
+            std::vector<bool> zero_row;
+            for (SizeType i = 0; i < SizeType(coupled.size()); ++i) {
+                // Leave some interior dofs in the skeleton as well
+                if (!coupled[i] && !constrained[i] && (i % 7) != 0) {
+                    eliminated.push_back(i + rr.begin());
+                } else {
+                    zero_row.push_back(constrained[i]);
+                }
+            }
+
+            SchurComplement<PetscMatrix> schur;
+            utopia_test_assert(schur.initialize_from_selection(A, eliminated));
+
+            auto S_layout = row_layout(*schur.reduced_matrix());
+            const SizeType n_skeleton = S_layout.local_size();
+            const int columns_per_process = 3;
+
+            Mat z = nullptr;
+            MatCreateAIJ(A.comm().get(),
+                         n_skeleton,
+                         columns_per_process,
+                         PETSC_DETERMINE,
+                         PETSC_DETERMINE,
+                         columns_per_process,
+                         nullptr,
+                         columns_per_process,
+                         nullptr,
+                         &z);
+
+            PetscInt row_begin = 0, column_begin = 0, n_columns = 0;
+            MatGetOwnershipRange(z, &row_begin, nullptr);
+            MatGetOwnershipRangeColumn(z, &column_begin, nullptr);
+            utopia_test_assert(SizeType(zero_row.size()) == n_skeleton);
+            for (SizeType i = 0; i < n_skeleton; ++i) {
+                if (zero_row[i]) continue;
+
+                for (int m = 0; m < columns_per_process; ++m) {
+                    const PetscInt row = row_begin + i, col = column_begin + m;
+                    const PetscScalar value = std::sin(0.1 * (row + 1) * (m + 1)) + (m == 0 ? 1. : 0.);
+                    MatSetValue(z, row, col, value, ADD_VALUES);
+                }
+
+                // One column of the next process, to check the coupling between processes
+                const PetscInt row = row_begin + i;
+                MatGetSize(z, nullptr, &n_columns);
+                const PetscInt col = (column_begin + columns_per_process) % n_columns;
+                MatSetValue(z, row, col, 0.5, ADD_VALUES);
+            }
+            MatAssemblyBegin(z, MAT_FINAL_ASSEMBLY);
+            MatAssemblyEnd(z, MAT_FINAL_ASSEMBLY);
+
+            Matrix Z(A.comm()), coarse(A.comm());
+            Z.own(z);
+            utopia_test_assert(schur.galerkin(Z, coarse));
+
+            Vector z_j(S_layout, 0.), S_z_j(S_layout, 0.);
+            Vec expected = nullptr, computed = nullptr;
+            MatCreateVecs(coarse.raw_type(), &computed, &expected);
+
+            Scalar max_error = 0., max_value = 0.;
+            for (PetscInt j = 0; j < n_columns; ++j) {
+                MatGetColumnVector(Z.raw_type(), z_j.raw_type(), j);
+                schur.apply(z_j, S_z_j);
+                MatMultTranspose(Z.raw_type(), S_z_j.raw_type(), expected);
+                MatGetColumnVector(coarse.raw_type(), computed, j);
+
+                PetscReal norm_expected = 0., norm_error = 0.;
+                VecNorm(expected, NORM_INFINITY, &norm_expected);
+                VecAXPY(computed, -1., expected);
+                VecNorm(computed, NORM_INFINITY, &norm_error);
+                max_error = std::max(max_error, Scalar(norm_error));
+                max_value = std::max(max_value, Scalar(norm_expected));
+            }
+
+            VecDestroy(&computed);
+            VecDestroy(&expected);
+
+            if (verbose && A.comm().rank() == 0) {
+                utopia::out() << "Schur galerkin: max error " << max_error << ", max value " << max_value << "\n";
+            }
+
+            utopia_test_assert(max_error <= 1e-10 * max_value);
+        }
+
+        // Diagonal scaling plus coarse spaces built from the constant vector, the near null space of the diffusion
+        void BDD_coarse_space() {
+            Matrix A;
+            Vector b, upper_bound;
+            create_diffusion_2D(40, 1., A, b, upper_bound);
+
+            auto ones = std::make_shared<Vector>(layout(b), 1.);
+            std::vector<std::shared_ptr<Vector>> modes{ones};
+
+            std::vector<int> blocks{0};
+#ifdef UTOPIA_ENABLE_METIS
+            blocks.push_back(4);
+#endif  // UTOPIA_ENABLE_METIS
+
+            for (int num_blocks : blocks) {
+                for (std::string groups : {"", "1", "1,2"}) {
+                    for (std::string combination : {"additive", "multiplicative"}) {
+                        const bool block_modes = groups != "1";
+                        auto inner_solver = std::make_shared<MPRGP<Matrix, Vector>>();
+                        BDDQPSolver<Matrix, Vector> solver(inner_solver);
+                        auto params = param_list(param("infinity", 100.),
+                                                 param("num_blocks", num_blocks),
+                                                 param("one_sided_interface", true),
+                                                 param("use_preconditioner", true),
+                                                 param("preconditioner_type", "coarse"),
+                                                 param("coarse_space",
+                                                       param_list(param("groups", groups),
+                                                                  param("block_modes", block_modes),
+                                                                  param("combination", combination),
+                                                                  param("verbose", verbose))),
+                                                 param("inner_solver",
+                                                       param_list(param("atol", 1e-11),
+                                                                  param("rtol", 1e-30),
+                                                                  param("stol", 1e-30),
+                                                                  param("max_it", 10000))));
+                        solver.read(params);
+                        solver.set_near_null_space(modes);
+                        solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
+
+                        Vector x(layout(b), 0.);
+                        utopia_test_assert(solver.solve(A, b, x));
+                        check_optimality(A, b, upper_bound, x, 1e-9);
+
+                        if (verbose && A.comm().rank() == 0) {
+                            utopia::out() << "BDD coarse, blocks " << num_blocks << ", groups \"" << groups
+                                          << "\", block modes " << block_modes << ", " << combination << ": "
+                                          << inner_solver->solution_status().iterates << " iterations\n";
+                        }
                     }
                 }
             }

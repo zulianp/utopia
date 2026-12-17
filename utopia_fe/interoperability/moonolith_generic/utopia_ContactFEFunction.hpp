@@ -52,7 +52,57 @@ namespace utopia {
 
         bool has_transformation() const override { return true; }
 
+        /// Rigid body modes of the displacement, from the coordinates of the nodes (before the transformation)
+        bool near_null_space(std::vector<std::shared_ptr<Vector_t>> &modes) override {
+            auto &space = *this->space();
+            const int dim = space.mesh().spatial_dimension();
+            const int n_var = space.n_var();
+            if (n_var != dim || (dim != 2 && dim != 3)) return false;
+
+            const int n_modes = dim == 3 ? 6 : 3;
+            modes.clear();
+
+            for (int m = 0; m < n_modes; ++m) {
+                auto mode = std::make_shared<Vector_t>();
+                space.create_vector(*mode);
+                mode->set(0.);
+
+                {
+                    auto view = view_device(*mode);
+                    space.node_eval([&](const Size_t idx, const Scalar_t *p) {
+                        Scalar_t u[3] = {0., 0., 0.};
+                        if (m < dim) {
+                            u[m] = 1.;
+                        } else if (dim == 2) {
+                            u[0] = -p[1];
+                            u[1] = p[0];
+                        } else if (m == 3) {
+                            u[1] = -p[2];
+                            u[2] = p[1];
+                        } else if (m == 4) {
+                            u[0] = p[2];
+                            u[2] = -p[0];
+                        } else {
+                            u[0] = -p[1];
+                            u[1] = p[0];
+                        }
+
+                        for (int d = 0; d < dim; ++d) view.set(idx * n_var + d, u[d]);
+                    });
+                }
+
+                space.apply_zero_constraints(*mode);
+                modes.push_back(mode);
+            }
+
+            return true;
+        }
+
         void transform(const Vector_t &x, Vector_t &x_constrained) override { contact_->transform(x, x_constrained); }
+
+        void transform_displacement(const Vector_t &x, Vector_t &x_constrained) override {
+            contact_->transform_displacement(x, x_constrained);
+        }
 
         void inverse_transform(const Vector_t &x_constrained, Vector_t &x) override {
             contact_->inverse_transform(x_constrained, x);

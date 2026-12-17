@@ -38,6 +38,9 @@ namespace utopia {
 
         virtual void set_selection(const std::shared_ptr<Vector> &) {}
 
+        /// Near null space of the operator (e.g., rigid body modes), for solvers that build coarse spaces from it
+        virtual void set_near_null_space(const std::vector<std::shared_ptr<Vector>> &) {}
+
         const BoxConstraints &get_box_constraints() const { return constraints_; }
         BoxConstraints &get_box_constraints() { return constraints_; }
 

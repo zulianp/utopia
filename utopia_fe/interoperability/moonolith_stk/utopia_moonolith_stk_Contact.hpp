@@ -29,6 +29,7 @@ namespace utopia {
             void transform(const Matrix &in, Matrix &out) override;
             void transform(const Vector &in, Vector &out) override;
             void inverse_transform(const Vector &in, Vector &out) override;
+            void transform_displacement(const Vector &in, Vector &out) override;
 
             std::shared_ptr<Matrix> orthogonal_transformation() override;
             std::shared_ptr<Matrix> mass_matrix() override;
