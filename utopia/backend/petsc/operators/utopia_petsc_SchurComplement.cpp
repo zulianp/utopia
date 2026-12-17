@@ -6,6 +6,7 @@
 #include "utopia_DeviceView.hpp"
 
 #include "utopia_Instance.hpp"
+#include "utopia_petsc_BlockInverseSolver.hpp"
 #include "utopia_petsc_CholmodSolver.hpp"
 #include "utopia_petsc_Factorization.hpp"
 
@@ -35,9 +36,12 @@ namespace utopia {
         std::string solver_package;
         std::string type;
 
-        // Only for CHOLMOD
+        // For CHOLMOD (double, single) and block_inverse (double, single, half)
         std::string precision{"double"};
+        // Only for CHOLMOD
         std::string factorization{"auto"};
+        // Only for block_inverse
+        PetscInt max_block_size{2000};
 
         bool verbose{false};
 
@@ -80,17 +84,25 @@ namespace utopia {
 
         bool create_A_II_inverse() {
             UTOPIA_TRACE_REGION_BEGIN("SchurComplement::initialize::decomposition");
+            const bool use_block_inverse = solver_package == "block_inverse";
             const bool use_cholmod =
                 solver_package == MATSOLVERCHOLMOD && type == PCCHOLESKY && CholmodSolver::is_available();
 
-            if (!use_cholmod && precision != "double") {
-                Utopia::Abort("SchurComplement: precision " + precision + " requires cholesky with cholmod!");
+            if (!use_cholmod && !use_block_inverse && precision != "double") {
+                Utopia::Abort("SchurComplement: precision " + precision +
+                              " requires cholesky with cholmod or block_inverse!");
             }
 
             std::shared_ptr<CholmodSolver> cholmod;
+            std::shared_ptr<BlockInverseSolver> block_inverse;
 
             if (!A_II_inv) {
-                if (use_cholmod) {
+                if (use_block_inverse) {
+                    block_inverse = std::make_shared<BlockInverseSolver>();
+                    block_inverse->set_precision(precision);
+                    block_inverse->set_max_block_size(max_block_size);
+                    A_II_inv = block_inverse;
+                } else if (use_cholmod) {
                     cholmod = std::make_shared<CholmodSolver>();
                     cholmod->set_precision(precision);
                     cholmod->set_factorization(factorization);
@@ -102,7 +114,7 @@ namespace utopia {
 
             assert(A_II.comm().size() == 1);
 
-            if (type == PCCHOLESKY) {
+            if (type == PCCHOLESKY || use_block_inverse) {
                 // A_II is a principal block of a symmetric positive definite matrix
                 MatSetOption(A_II.raw_type(), MAT_SPD, PETSC_TRUE);
             }
@@ -110,7 +122,7 @@ namespace utopia {
             A_II_inv->update(make_ref(A_II));
 
             if (verbose) {
-                describe_local_problems(cholmod.get());
+                describe_local_problems(cholmod.get(), block_inverse.get());
             }
 
             UTOPIA_TRACE_REGION_END("SchurComplement::initialize::decomposition");
@@ -118,7 +130,7 @@ namespace utopia {
         }
 
         /// The slowest process determines the time of the local solves, hence the maximum matters
-        void describe_local_problems(const CholmodSolver *cholmod) const {
+        void describe_local_problems(const CholmodSolver *cholmod, const BlockInverseSolver *block_inverse) const {
             const Scalar n = A_II.rows();
             std::stringstream ss;
             ss << "Eliminated dofs per process: mean " << comm.sum(n) / comm.size() << ", max " << comm.max(n) << "\n";
@@ -128,6 +140,15 @@ namespace utopia {
                 ss << "Factor entries per process (" << precision << "): mean " << comm.sum(nnz) / comm.size()
                    << ", max " << comm.max(nnz) << ", supernodal on " << comm.sum(SizeType(cholmod->is_supernodal()))
                    << " of " << comm.size() << " processes\n";
+            }
+
+            if (block_inverse) {
+                const Scalar n_blocks = block_inverse->n_blocks();
+                const Scalar max_block = block_inverse->max_block();
+                const Scalar mb = block_inverse->stored_bytes() / (1024. * 1024.);
+                ss << "Block inverses per process (" << precision << "): blocks mean "
+                   << comm.sum(n_blocks) / comm.size() << ", largest block " << comm.max(max_block)
+                   << " rows, memory mean " << comm.sum(mb) / comm.size() << " MB, max " << comm.max(mb) << " MB\n";
             }
 
             comm.root_print(ss.str(), utopia::out().stream());
@@ -285,6 +306,7 @@ namespace utopia {
         in.get("type", impl_->type);
         in.get("precision", impl_->precision);
         in.get("factorization", impl_->factorization);
+        in.get("max_block_size", impl_->max_block_size);
         in.get("verbose", impl_->verbose);
     }
 

@@ -30,6 +30,7 @@
 #include "utopia_petsc_BDDLinearSolver.hpp"
 #include "utopia_petsc_BDDOperator.hpp"
 #include "utopia_petsc_BDDQPSolver.hpp"
+#include "utopia_petsc_BlockInverseSolver.hpp"
 #include "utopia_petsc_CholmodSolver.hpp"
 #include "utopia_petsc_Matrix_impl.hpp"
 #include "utopia_petsc_MultigridMPRGP.hpp"
@@ -797,8 +798,9 @@ namespace utopia {
             }
         }
 
-        // The factorization in single precision perturbs the matrix of the QP. As in the Newton method, the residual is
-        // computed in double precision, hence the sequence of QPs converges to the solution of the original problem.
+        // The local solves in single or half precision perturb the matrix of the QP. As in the Newton method, the
+        // residual is computed in double precision, hence the sequence of QPs converges to the solution of the original
+        // problem.
         void BDD_local_solver_options() {
             Matrix A;
             Vector b, upper_bound;
@@ -820,46 +822,70 @@ namespace utopia {
                 precisions.push_back("single");
             }
 
+            // The local solvers: the factorization (cholmod if available) in its precisions and factorizations, and
+            // the explicit block inverses in all precisions
+            struct LocalSolver {
+                std::string package, factorization, precision;
+            };
+
+            std::vector<LocalSolver> local_solvers;
+            for (auto &factorization : factorizations) {
+                for (auto &precision : precisions) {
+                    local_solvers.push_back({CholmodSolver::is_available() ? "cholmod" : "", factorization, precision});
+                }
+            }
+
+            std::vector<std::string> inverse_precisions{"double", "single"};
+            if (BlockInverseSolver::is_half_precision_available()) {
+                inverse_precisions.push_back("half");
+            }
+
+            for (auto &precision : inverse_precisions) {
+                local_solvers.push_back({"block_inverse", "", precision});
+            }
+
             for (int block_size : block_sizes) {
-                for (auto &factorization : factorizations) {
-                    for (auto &precision : precisions) {
-                        auto schur_complement =
-                            param_list(param("precision", precision), param("factorization", factorization));
+                for (auto &local : local_solvers) {
+                    const std::string &precision = local.precision;
+                    auto schur_complement = param_list(param("precision", precision));
 
-                        if (CholmodSolver::is_available()) {
-                            schur_complement.set("solver_package", "cholmod");
-                            schur_complement.set("type", "cholesky");
-                        }
-
-                        BDDQPSolver<Matrix, Vector> solver(std::make_shared<MPRGP<Matrix, Vector>>());
-                        auto params = param_list(param("infinity", 100.),
-                                                 param("target_block_size", block_size),
-                                                 param("one_sided_interface", true),
-                                                 param("use_preconditioner", true),
-                                                 param("preconditioner_type", "inv_diag"),
-                                                 param("schur_complement", std::move(schur_complement)),
-                                                 param("inner_solver",
-                                                       param_list(param("atol", 1e-11),
-                                                                  param("rtol", 1e-30),
-                                                                  param("stol", 1e-30),
-                                                                  param("max_it", 10000))));
-                        solver.read(params);
-
-                        Vector x(layout(b), 0.);
-                        const int n_steps = precision == "single" ? 4 : 1;
-
-                        for (int k = 0; k < n_steps; ++k) {
-                            Vector r = b - A * x;
-                            Vector gap = upper_bound - x;
-                            Vector correction(layout(b), 0.);
-
-                            solver.set_box_constraints(make_upper_bound_constraints(make_ref(gap)));
-                            utopia_test_assert(solver.solve(A, r, correction));
-                            x += correction;
-                        }
-
-                        check_optimality(A, b, upper_bound, x, 1e-9);
+                    if (local.package == "cholmod") {
+                        schur_complement.set("solver_package", "cholmod");
+                        schur_complement.set("type", "cholesky");
+                        schur_complement.set("factorization", local.factorization);
+                    } else if (local.package == "block_inverse") {
+                        schur_complement.set("solver_package", "block_inverse");
                     }
+
+                    BDDQPSolver<Matrix, Vector> solver(std::make_shared<MPRGP<Matrix, Vector>>());
+                    auto params = param_list(param("infinity", 100.),
+                                             param("target_block_size", block_size),
+                                             param("one_sided_interface", true),
+                                             param("use_preconditioner", true),
+                                             param("preconditioner_type", "inv_diag"),
+                                             param("schur_complement", std::move(schur_complement)),
+                                             param("inner_solver",
+                                                   param_list(param("atol", 1e-11),
+                                                              param("rtol", 1e-30),
+                                                              param("stol", 1e-30),
+                                                              param("max_it", 10000))));
+                    solver.read(params);
+
+                    Vector x(layout(b), 0.);
+                    // The reduced precision perturbs the operator: the outer iteration corrects it
+                    const int n_steps = precision == "double" ? 1 : (precision == "single" ? 4 : 8);
+
+                    for (int k = 0; k < n_steps; ++k) {
+                        Vector r = b - A * x;
+                        Vector gap = upper_bound - x;
+                        Vector correction(layout(b), 0.);
+
+                        solver.set_box_constraints(make_upper_bound_constraints(make_ref(gap)));
+                        utopia_test_assert(solver.solve(A, r, correction));
+                        x += correction;
+                    }
+
+                    check_optimality(A, b, upper_bound, x, 1e-9);
                 }
             }
         }
