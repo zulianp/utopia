@@ -53,13 +53,14 @@ namespace utopia {
         bool has_transformation() const override { return true; }
 
         /// Rigid body modes of the displacement, from the coordinates of the nodes (before the transformation)
-        bool near_null_space(std::vector<std::shared_ptr<Vector_t>> &modes) override {
+        bool near_null_space(std::vector<std::shared_ptr<Vector_t>> &modes, const bool affine = false) override {
             auto &space = *this->space();
             const int dim = space.mesh().spatial_dimension();
             const int n_var = space.n_var();
             if (n_var != dim || (dim != 2 && dim != 3)) return false;
 
-            const int n_modes = dim == 3 ? 6 : 3;
+            // Rigid: translations, then rotations. Affine: for each component c, the constant and the coordinates.
+            const int n_modes = affine ? dim * (dim + 1) : (dim == 3 ? 6 : 3);
             modes.clear();
 
             for (int m = 0; m < n_modes; ++m) {
@@ -71,7 +72,10 @@ namespace utopia {
                     auto view = view_device(*mode);
                     space.node_eval([&](const Size_t idx, const Scalar_t *p) {
                         Scalar_t u[3] = {0., 0., 0.};
-                        if (m < dim) {
+                        if (affine) {
+                            const int c = m / (dim + 1), j = m % (dim + 1);
+                            u[c] = j == 0 ? 1. : p[j - 1];
+                        } else if (m < dim) {
                             u[m] = 1.;
                         } else if (dim == 2) {
                             u[0] = -p[1];

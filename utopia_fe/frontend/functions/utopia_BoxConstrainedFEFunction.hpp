@@ -36,8 +36,12 @@ namespace utopia {
         virtual void transform(const Matrix_t &H, Matrix_t &H_constrained) = 0;
         virtual std::shared_ptr<Vector_t> selection() = 0;
 
-        /// Near null space of the hessian (e.g., the rigid body modes), if the function provides it
-        virtual bool near_null_space(std::vector<std::shared_ptr<Vector_t>> & /*modes*/) { return false; }
+        /// Near null space of the hessian (e.g., the rigid body modes), if the function provides it. With affine, the
+        /// affine displacements instead (each component constant or linear in one coordinate), which contain the rigid
+        /// body modes and add the constant strains.
+        virtual bool near_null_space(std::vector<std::shared_ptr<Vector_t>> & /*modes*/, const bool /*affine*/ = false) {
+            return false;
+        }
 
         bool value(const Vector_t & /*point*/, Scalar_t & /*value*/) const override { return false; }
 
@@ -171,6 +175,9 @@ namespace utopia {
             in.get("export_sqp_system", export_sqp_system_);
             // Pass the near null space (e.g., the rigid body modes) to the QP solver, e.g., for coarse spaces
             in.get("rigid_body_modes", rigid_body_modes_);
+            // Affine displacements instead of the rigid body modes (implies rigid_body_modes)
+            in.get("affine_modes", affine_modes_);
+            if (affine_modes_) rigid_body_modes_ = true;
         }
 
         void ensure_qp_solver() {
@@ -208,7 +215,7 @@ namespace utopia {
                               {" it. ", "|| u_old - u_new ||_2", "|| u_old - u_new ||_A"});
 
             modes_.clear();
-            if (rigid_body_modes_ && !fun.near_null_space(modes_)) {
+            if (rigid_body_modes_ && !fun.near_null_space(modes_, affine_modes_)) {
                 x.comm().root_print("BoxConstrainedFEFunctionSolver: the function provides no rigid body modes");
             }
 
@@ -462,6 +469,7 @@ namespace utopia {
         bool print_active_set_{false};
         bool export_sqp_system_{false};
         bool rigid_body_modes_{false};
+        bool affine_modes_{false};
         std::vector<std::shared_ptr<Vector_t>> modes_, modes_c_;
 
         // FIXME move somewhere else
