@@ -370,6 +370,15 @@ namespace utopia {
 
     bool SchurComplement<PetscMatrix>::galerkin(const PetscMatrix &Z, PetscMatrix &coarse, PetscMatrix *S_Z) const {
         UTOPIA_TRACE_SCOPE("SchurComplement::galerkin");
+        return products(Z, &coarse, S_Z);
+    }
+
+    bool SchurComplement<PetscMatrix>::multiply(const PetscMatrix &Z, PetscMatrix &S_Z) const {
+        UTOPIA_TRACE_SCOPE("SchurComplement::multiply");
+        return products(Z, nullptr, &S_Z);
+    }
+
+    bool SchurComplement<PetscMatrix>::products(const PetscMatrix &Z, PetscMatrix *coarse, PetscMatrix *S_Z) const {
 
         Mat z = Z.raw_type();
         MPI_Comm comm = PetscObjectComm(reinterpret_cast<PetscObject>(z));
@@ -492,7 +501,9 @@ namespace utopia {
 
             if (ok) {
                 MatAXPY(s_z, -1., correction, DIFFERENT_NONZERO_PATTERN);
-                ok = MatTransposeMatMult(z, s_z, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &product) == PETSC_SUCCESS;
+                if (coarse) {
+                    ok = MatTransposeMatMult(z, s_z, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &product) == PETSC_SUCCESS;
+                }
             }
 
             if (ok) {
@@ -508,9 +519,9 @@ namespace utopia {
             if (ok) MatAXPY(product, -1., correction, DIFFERENT_NONZERO_PATTERN);
         }
 
-        if (ok) {
-            coarse.destroy();
-            coarse.own(product);
+        if (ok && coarse) {
+            coarse->destroy();
+            coarse->own(product);
         } else if (product) {
             MatDestroy(&product);
         }

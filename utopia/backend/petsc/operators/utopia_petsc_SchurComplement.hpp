@@ -49,6 +49,13 @@ namespace utopia {
          */
         bool galerkin(const PetscMatrix &Z, PetscMatrix &coarse, PetscMatrix *S_Z = nullptr) const;
 
+        /**
+         * @brief The product S Z = A_GG Z - A_GI inv(A_II) A_IG Z alone, with the same local solves as galerkin. Its rows
+         * are those of the skeleton owned by this process, so that each process can form Z^T S Z for selected columns
+         * from its own rows, without the products of PETSc that gather the rows of columns spread over many processes.
+         */
+        bool multiply(const PetscMatrix &Z, PetscMatrix &S_Z) const;
+
         void set_solver(const std::shared_ptr<LinearSolver<PetscMatrix, PetscVector>> &solver);
 
         void read(Input &in) override;
@@ -63,6 +70,8 @@ namespace utopia {
 
         class Impl;
         std::unique_ptr<Impl> impl_;
+
+        bool products(const PetscMatrix &Z, PetscMatrix *coarse, PetscMatrix *S_Z) const;
     };
 }  // namespace utopia
 

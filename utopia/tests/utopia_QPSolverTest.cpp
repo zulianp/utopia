@@ -873,16 +873,28 @@ namespace utopia {
             Z.own(z);
             utopia_test_assert(schur.galerkin(Z, coarse));
 
-            Vector z_j(S_layout, 0.), S_z_j(S_layout, 0.);
+            // S Z alone, column by column against the operator
+            Matrix S_Z(A.comm());
+            utopia_test_assert(schur.multiply(Z, S_Z));
+
+            Vector z_j(S_layout, 0.), S_z_j(S_layout, 0.), S_Z_j(S_layout, 0.);
             Vec expected = nullptr, computed = nullptr;
             MatCreateVecs(coarse.raw_type(), &computed, &expected);
 
-            Scalar max_error = 0., max_value = 0.;
+            Scalar max_error = 0., max_value = 0., max_s_z_error = 0., max_s_z = 0.;
             for (PetscInt j = 0; j < n_columns; ++j) {
                 MatGetColumnVector(Z.raw_type(), z_j.raw_type(), j);
                 schur.apply(z_j, S_z_j);
                 MatMultTranspose(Z.raw_type(), S_z_j.raw_type(), expected);
                 MatGetColumnVector(coarse.raw_type(), computed, j);
+
+                MatGetColumnVector(S_Z.raw_type(), S_Z_j.raw_type(), j);
+                PetscReal norm_s_z = 0., norm_s_z_error = 0.;
+                VecNorm(S_z_j.raw_type(), NORM_INFINITY, &norm_s_z);
+                VecAXPY(S_Z_j.raw_type(), -1., S_z_j.raw_type());
+                VecNorm(S_Z_j.raw_type(), NORM_INFINITY, &norm_s_z_error);
+                max_s_z_error = std::max(max_s_z_error, Scalar(norm_s_z_error));
+                max_s_z = std::max(max_s_z, Scalar(norm_s_z));
 
                 PetscReal norm_expected = 0., norm_error = 0.;
                 VecNorm(expected, NORM_INFINITY, &norm_expected);
@@ -896,10 +908,12 @@ namespace utopia {
             VecDestroy(&expected);
 
             if (verbose && A.comm().rank() == 0) {
-                utopia::out() << "Schur galerkin: max error " << max_error << ", max value " << max_value << "\n";
+                utopia::out() << "Schur galerkin: max error " << max_error << ", max value " << max_value
+                              << "; S Z: max error " << max_s_z_error << ", max value " << max_s_z << "\n";
             }
 
             utopia_test_assert(max_error <= 1e-10 * max_value);
+            utopia_test_assert(max_s_z_error <= 1e-10 * max_s_z);
         }
 
         // Diagonal scaling plus coarse spaces built from the constant vector, the near null space of the diffusion

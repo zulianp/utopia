@@ -27,7 +27,8 @@ namespace utopia {
      *    over all processes. With "1,72" the modes of each process are coupled within groups of 72 processes (e.g., a
      *    socket), and the modes of each group of 72 processes are coupled over all processes.
      *
-     * The coarse matrices are the blocks of the Galerkin product Z^T S Z, computed once per matrix. With
+     * The coarse matrix of each level is its own block Z_l^T S Z_l of the Galerkin product, computed once per matrix
+     * from S Z: each process forms its part from its rows, and the groups of the level sum them. With
      * Q = sum_l Z_l inv(A_l) Z_l^T and D = diag(A_GG) the preconditioner is
      *    additive:        P = inv(D) + Q
      *    multiplicative:  P = Q + (I - Q S) inv(D) (I - S Q)   (balancing form)
@@ -47,7 +48,7 @@ namespace utopia {
 
         /**
          * block_modes: coarse functions for the blocks of each process (default true)
-         * combination: multiplicative (default) or additive
+         * combination: additive (default) or multiplicative
          * groups:      sizes of the groups of processes, separated by commas, increasing, each one a multiple of the
          *              previous one (default empty: no groups). With "1" the modes of each process are coupled over
          *              all processes.

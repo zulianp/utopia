@@ -9,6 +9,7 @@
 #include <petscblaslapack.h>
 
 #include <algorithm>
+#include <functional>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -294,7 +295,7 @@ namespace utopia {
 
         bool block_modes{true};
         std::string groups;
-        std::string combination{"multiplicative"};
+        std::string combination{"additive"};
         bool verbose{false};
 
         // Multiplicative combination
@@ -626,13 +627,16 @@ namespace utopia {
             MatAssemblyEnd(Z, MAT_FINAL_ASSEMBLY);
         }
 
-        PetscMatrix Z_wrapper{PetscCommunicator(comm)}, coarse{PetscCommunicator(comm)};
+        PetscMatrix Z_wrapper{PetscCommunicator(comm)};
         Z_wrapper.own(Z);
 
+        // S Z, from which each level forms its own block of Z^T S Z. The couplings between levels, which the
+        // combinations do not use, are never formed: for functions spread over many processes they would have to be
+        // gathered on their owners.
         const bool multiplicative = impl_->combination == "multiplicative";
-        if (multiplicative) impl_->S_Z = std::make_shared<PetscMatrix>(PetscCommunicator(comm));
+        auto S_Z = std::make_shared<PetscMatrix>(PetscCommunicator(comm));
 
-        if (!schur.galerkin(Z_wrapper, coarse, multiplicative ? impl_->S_Z.get() : nullptr)) {
+        if (!schur.multiply(Z_wrapper, *S_Z)) {
             for (int j = 0; j < n_group_levels; ++j) {
                 MPI_Comm_free(&group_comms[j]);
                 MPI_Comm_free(&coupling_comms[j]);
@@ -640,10 +644,52 @@ namespace utopia {
             return false;
         }
 
-        Mat Ac = coarse.raw_type();
+        Mat sz = S_Z->raw_type();
+        PetscInt sz_row_begin = 0;
+        MatGetOwnershipRange(sz, &sz_row_begin, nullptr);
         bool ok = true;
 
-        // Block level: rows and columns of the block functions of this process
+        // Z_l^T (S Z_l) from the rows of this process. to_level maps a column of Z to the level, or returns -1.
+        auto local_block = [&](const Impl::Level &level, const std::function<int(PetscInt)> &to_level) {
+            std::vector<double> dense(level.n * level.n, 0.);
+            std::vector<std::pair<int, double>> row;
+            for (int i = 0; i < n_skeleton; ++i) {
+                if (level.rowptr[i] == level.rowptr[i + 1]) continue;
+
+                PetscInt ncols = 0;
+                const PetscInt *cols = nullptr;
+                const PetscScalar *vals = nullptr;
+                const PetscInt r = sz_row_begin + i;
+                MatGetRow(sz, r, &ncols, &cols, &vals);
+                row.clear();
+                for (PetscInt k = 0; k < ncols; ++k) {
+                    const int c = to_level(cols[k]);
+                    if (c >= 0) row.emplace_back(c, vals[k]);
+                }
+                MatRestoreRow(sz, r, &ncols, &cols, &vals);
+
+                for (int k = level.rowptr[i]; k < level.rowptr[i + 1]; ++k) {
+                    const int a = level.colidx[k];
+                    const double z_a = level.values[k];
+                    for (auto &e : row) dense[a + e.first * level.n] += z_a * e.second;
+                }
+            }
+            return dense;
+        };
+
+        // Symmetric part, then Cholesky
+        auto factorize = [&](Impl::Level &level) {
+            const int n = level.n;
+            for (int r = 0; r < n; ++r) {
+                for (int c = r + 1; c < n; ++c) {
+                    const double v = 0.5 * (level.factor[r + c * n] + level.factor[c + r * n]);
+                    level.factor[r + c * n] = level.factor[c + r * n] = v;
+                }
+            }
+            return cholesky(n, level.factor);
+        };
+
+        // Block level: the block functions of this process, coupled within the process
         if (n_block_functions > 0 || impl_->block_modes) {
             Impl::Level level;
             level.name = "blocks";
@@ -651,22 +697,6 @@ namespace utopia {
             level.own_offset = 0;
             level.own_count = n_block_functions;
             level.column_offset = 0;
-            level.factor.assign(level.n * level.n, 0.);
-
-            for (int r = 0; r < level.n; ++r) {
-                PetscInt ncols = 0;
-                const PetscInt *cols = nullptr;
-                const PetscScalar *vals = nullptr;
-                const PetscInt row = column_start + r;
-                MatGetRow(Ac, row, &ncols, &cols, &vals);
-                for (PetscInt k = 0; k < ncols; ++k) {
-                    const PetscInt c = cols[k] - column_start;
-                    if (c >= 0 && c < level.n) level.factor[r + c * level.n] = vals[k];
-                }
-                MatRestoreRow(Ac, row, &ncols, &cols, &vals);
-            }
-
-            ok = cholesky(level.n, level.factor) && ok;
 
             level.rowptr.assign(1, 0);
             for (int i = 0; i < n_skeleton; ++i) {
@@ -679,6 +709,12 @@ namespace utopia {
                 }
                 level.rowptr.push_back(level.colidx.size());
             }
+
+            level.factor = local_block(level, [&](const PetscInt c) {
+                const PetscInt local = c - column_start;
+                return local >= 0 && local < n_block_functions ? int(local) : -1;
+            });
+            ok = factorize(level) && ok;
 
             level.buffer.resize(level.n);
             impl_->levels.push_back(std::move(level));
@@ -721,29 +757,6 @@ namespace utopia {
                 }
             }
 
-            std::vector<double> dense(n * n, 0.);
-            if (is_leader[j]) {
-                for (int m = 0; m < own_k; ++m) {
-                    PetscInt ncols = 0;
-                    const PetscInt *cols = nullptr;
-                    const PetscScalar *vals = nullptr;
-                    const PetscInt row = group_start[j] + m;
-                    MatGetRow(Ac, row, &ncols, &cols, &vals);
-                    for (PetscInt k = 0; k < ncols; ++k) {
-                        const auto it = std::upper_bound(starts.begin(), starts.end(), int(cols[k]));
-                        if (it == starts.begin()) continue;
-                        const int a = int(it - starts.begin()) - 1;
-                        const int local = cols[k] - starts[a];
-                        if (local < counts[a]) dense[(own_offset + m) + (offsets[a] + local) * n] = vals[k];
-                    }
-                    MatRestoreRow(Ac, row, &ncols, &cols, &vals);
-                }
-            }
-
-            level.factor.resize(n * n);
-            MPI_Allreduce(dense.data(), level.factor.data(), n * n, MPI_DOUBLE, MPI_SUM, cc);
-            ok = cholesky(n, level.factor) && ok;
-
             level.rowptr.assign(1, 0);
             for (int i = 0; i < n_skeleton; ++i) {
                 const int l = group_label(j, i);
@@ -756,10 +769,24 @@ namespace utopia {
                 level.rowptr.push_back(level.colidx.size());
             }
 
+            const auto dense = local_block(level, [&](const PetscInt c) {
+                const auto it = std::upper_bound(starts.begin(), starts.end(), int(c));
+                if (it == starts.begin()) return -1;
+                const int a = int(it - starts.begin()) - 1;
+                const int local = int(c) - starts[a];
+                return local < counts[a] ? offsets[a] + local : -1;
+            });
+
+            level.factor.resize(n * n);
+            MPI_Allreduce(dense.data(), level.factor.data(), n * n, MPI_DOUBLE, MPI_SUM, cc);
+            ok = factorize(level) && ok;
+
             level.buffer.resize(n);
             impl_->levels.push_back(std::move(level));
             MPI_Comm_free(&group_comms[j]);
         }
+
+        if (multiplicative) impl_->S_Z = S_Z;
 
         ok = PetscCommunicator(comm).min(int(ok));
 
