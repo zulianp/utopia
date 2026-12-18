@@ -63,6 +63,11 @@ namespace utopia {
          *              whole coarse problem
          * profile:     time each phase of each level in the application (restriction, waiting for the group, exchange,
          *              solve, prolongation), with an additional barrier per level with groups (default false)
+         * reuse:       keep the coarse functions and matrices of the last setup while the skeleton and its constrained
+         *              dofs stay the same on all processes, and update only the diagonal (default false). For sequences
+         *              of similar matrices (e.g., Newton or contact iterations). The solution does not depend on it:
+         *              the preconditioner is symmetric positive definite for any coarse matrices, but the number of
+         *              iterations may grow if the matrix changes much. Calling read again discards the last setup.
          */
         void read(Input &in) override;
 
@@ -87,6 +92,9 @@ namespace utopia {
                   const std::shared_ptr<PetscVector> &inv_diag);
 
         bool apply(const PetscVector &rhs, PetscVector &sol) override;
+
+        /// Number of times init computed the coarse spaces instead of reusing them
+        int num_setups() const;
 
         /// Settings are copied, init has to be called again.
         SkeletonCoarseSpace *clone() const override;

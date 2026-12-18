@@ -35,6 +35,7 @@
 #include "utopia_petsc_CholmodSolver.hpp"
 #include "utopia_petsc_Matrix_impl.hpp"
 #include "utopia_petsc_MultigridMPRGP.hpp"
+#include "utopia_petsc_SkeletonCoarseSpace.hpp"
 #include "utopia_petsc_Vector_impl.hpp"
 #endif  // UTOPIA_ENABLE_PETSC
 
@@ -477,6 +478,7 @@ namespace utopia {
             UTOPIA_RUN_TEST(BDD_optimality);
             UTOPIA_RUN_TEST(Schur_galerkin);
             UTOPIA_RUN_TEST(BDD_coarse_space);
+            UTOPIA_RUN_TEST(BDD_coarse_space_reuse);
             UTOPIA_RUN_TEST(poly_qp);
         }
 
@@ -970,6 +972,77 @@ namespace utopia {
                                           << inner_solver->solution_status().iterates << " iterations\n";
                         }
                     }
+                }
+            }
+        }
+
+        // The coarse space is kept if only the values of the matrix change, and computed again if the skeleton changes
+        void BDD_coarse_space_reuse() {
+            Matrix A;
+            Vector b, upper_bound;
+            create_diffusion_2D(40, 1., A, b, upper_bound);
+
+            // Same solution, but the kept coarse matrices are wrong by a factor
+            Matrix A_scaled = 3. * A;
+            Vector b_scaled = 3. * b;
+
+            // Fewer dofs with bounds, hence another skeleton
+            Vector other_bound(layout(b), 1000.);
+            {
+                auto r = range(other_bound);
+                Read<Vector> read(upper_bound);
+                Write<Vector> write(other_bound);
+                for (SizeType dof = r.begin(); dof < r.end(); ++dof) {
+                    if (dof / 40 > 28) other_bound.set(dof, upper_bound.get(dof));
+                }
+            }
+
+            std::vector<std::shared_ptr<Vector>> modes{std::make_shared<Vector>(layout(b), 1.)};
+
+            for (bool reuse : {false, true}) {
+                for (std::string combination : {"additive", "multiplicative"}) {
+                    auto inner_solver = std::make_shared<MPRGP<Matrix, Vector>>();
+                    BDDQPSolver<Matrix, Vector> solver(inner_solver);
+                    auto params = param_list(param("infinity", 100.),
+                                             param("determine_boolean_selector", true),
+                                             param("one_sided_interface", true),
+                                             param("use_preconditioner", true),
+                                             param("preconditioner_type", "coarse"),
+                                             param("coarse_space",
+                                                   param_list(param("groups", "1,2"),
+                                                              param("combination", combination),
+                                                              param("reuse", reuse),
+                                                              param("verbose", verbose))),
+                                             param("inner_solver",
+                                                   param_list(param("atol", 1e-11),
+                                                              param("rtol", 1e-30),
+                                                              param("stol", 1e-30),
+                                                              param("max_it", 10000))));
+                    solver.read(params);
+                    solver.set_near_null_space(modes);
+
+                    auto solve = [&](const Matrix &mat, const Vector &rhs, const Vector &bound, const int num_setups) {
+                        solver.set_box_constraints(make_upper_bound_constraints(std::make_shared<Vector>(bound)));
+                        Vector x(layout(rhs), 0.);
+                        utopia_test_assert(solver.solve(mat, rhs, x));
+                        utopia_test_assert(inner_solver->solution_status().iterates < 10000);
+                        check_optimality(mat, rhs, bound, x, 1e-9);
+
+                        auto coarse = std::dynamic_pointer_cast<SkeletonCoarseSpace>(inner_solver->face_preconditioner());
+                        utopia_test_assert(coarse != nullptr);
+                        utopia_test_assert(coarse->num_setups() == num_setups);
+
+                        if (verbose && mat.comm().rank() == 0) {
+                            utopia::out() << "BDD coarse " << combination << ", reuse " << reuse << ": "
+                                          << inner_solver->solution_status().iterates << " iterations, "
+                                          << coarse->num_setups() << " setups\n";
+                        }
+                    };
+
+                    solve(A, b, upper_bound, 1);
+                    solve(A_scaled, b_scaled, upper_bound, reuse ? 1 : 2);
+                    solve(A, b, other_bound, reuse ? 2 : 3);
+                    solve(A_scaled, b_scaled, other_bound, reuse ? 2 : 4);
                 }
             }
         }

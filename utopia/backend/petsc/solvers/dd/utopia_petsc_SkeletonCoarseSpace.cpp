@@ -445,6 +445,7 @@ namespace utopia {
         ~Impl() { clear(); }
 
         void clear() {
+            is_set_up = false;
             for (auto &l : levels) l.free_comm();
             levels.clear();
             S_Z = nullptr;
@@ -459,6 +460,14 @@ namespace utopia {
         bool verbose{false};
         bool profile{false};
         std::string exchange{"auto"};
+        bool reuse{false};
+
+        // What the last complete setup depends on, to decide if it can be reused
+        bool is_set_up{false};
+        IndexSet last_skeleton_dofs;
+        std::vector<bool> last_is_constrained;  // for the skeleton dofs
+        std::size_t last_n_modes{0};
+        int num_setups{0};
 
         // Multiplicative combination
         std::shared_ptr<PetscMatrix> S_Z;
@@ -480,6 +489,9 @@ namespace utopia {
         in.get("verbose", impl_->verbose);
         in.get("profile", impl_->profile);
         in.get("exchange", impl_->exchange);
+        in.get("reuse", impl_->reuse);
+        impl_->is_set_up = false;  // the settings may have changed
+
         if (impl_->exchange != "auto" && impl_->exchange != "allgather" && impl_->exchange != "allreduce") {
             Utopia::Abort("SkeletonCoarseSpace: exchange must be auto, allgather or allreduce");
         }
@@ -497,8 +509,11 @@ namespace utopia {
         ptr->impl_->verbose = impl_->verbose;
         ptr->impl_->profile = impl_->profile;
         ptr->impl_->exchange = impl_->exchange;
+        ptr->impl_->reuse = impl_->reuse;
         return ptr;
     }
+
+    int SkeletonCoarseSpace::num_setups() const { return impl_->num_setups; }
 
     bool SkeletonCoarseSpace::init(const PetscMatrix &matrix,
                                    const SchurComplement<PetscMatrix> &schur,
@@ -510,11 +525,34 @@ namespace utopia {
                                    const std::shared_ptr<PetscVector> &inv_diag) {
         UTOPIA_TRACE_SCOPE("SkeletonCoarseSpace::init");
         const auto start = std::chrono::steady_clock::now();
+        MPI_Comm comm = PetscObjectComm(reinterpret_cast<PetscObject>(inv_diag->raw_type()));
+
+        std::vector<bool> is_skeleton_constrained;
+        if (impl_->reuse) {
+            const SizeType begin = matrix.row_range().begin();
+            is_skeleton_constrained.reserve(skeleton_dofs.size());
+            for (auto dof : skeleton_dofs) is_skeleton_constrained.push_back(is_constrained[dof - begin]);
+
+            // All processes have to take the same decision
+            int same = impl_->is_set_up && impl_->last_n_modes == modes.size() &&
+                       impl_->last_skeleton_dofs == skeleton_dofs &&
+                       impl_->last_is_constrained == is_skeleton_constrained;
+            MPI_Allreduce(MPI_IN_PLACE, &same, 1, MPI_INT, MPI_MIN, comm);
+
+            if (same) {
+                impl_->inv_diag = inv_diag;
+                if (impl_->verbose) {
+                    PetscCommunicator(comm).root_print("Coarse space: reusing the last setup\n",
+                                                       utopia::out().stream());
+                }
+                return true;
+            }
+        }
 
         impl_->clear();
         impl_->inv_diag = inv_diag;
+        ++impl_->num_setups;
 
-        MPI_Comm comm = PetscObjectComm(reinterpret_cast<PetscObject>(inv_diag->raw_type()));
         int rank = 0, size = 1;
         MPI_Comm_rank(comm, &rank);
         MPI_Comm_size(comm, &size);
@@ -1003,6 +1041,13 @@ namespace utopia {
 
         if (!ok) {
             PetscCommunicator(comm).root_print("SkeletonCoarseSpace: a coarse matrix is not positive definite\n");
+        }
+
+        if (ok && impl_->reuse) {
+            impl_->last_skeleton_dofs = skeleton_dofs;
+            impl_->last_is_constrained = std::move(is_skeleton_constrained);
+            impl_->last_n_modes = modes.size();
+            impl_->is_set_up = true;
         }
 
         return ok;
