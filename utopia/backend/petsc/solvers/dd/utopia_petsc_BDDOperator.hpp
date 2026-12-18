@@ -53,6 +53,9 @@ namespace utopia {
 
         Selector &selector();
 
+        /// Near null space of the matrix (e.g., rigid body modes), needed by the preconditioner "coarse"
+        void set_near_null_space(const std::vector<std::shared_ptr<Vector>> &modes);
+
         UTOPIA_NVCC_PRIVATE
         class Impl;
         std::unique_ptr<Impl> impl_;

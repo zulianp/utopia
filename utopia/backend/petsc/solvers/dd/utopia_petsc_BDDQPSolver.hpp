@@ -37,6 +37,7 @@ namespace utopia {
         void update(const std::shared_ptr<const Matrix> &op) override;
 
         void set_selection(const std::shared_ptr<Vector> &boolean_selector) override;
+        void set_near_null_space(const std::vector<std::shared_ptr<Vector>> &modes) override;
 
     private:
         class Impl;

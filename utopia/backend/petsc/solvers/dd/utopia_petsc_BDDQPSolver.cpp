@@ -13,6 +13,7 @@
 
 #include "utopia_petsc_BDDOperator.hpp"
 #include "utopia_petsc_Factorization.hpp"
+#include "utopia_petsc_SkeletonMultigrid.hpp"
 
 #include "utopia_DeviceView.hpp"
 
@@ -124,40 +125,14 @@ namespace utopia {
 
                 impl_->solver->lower_bound() = l_G;
             }
-#if 0
-            if (impl_->use_preconditioner) {
-                std::cout << "BDDQPSolver: Using preconditoner!!!\n";
-                auto &&skeleton_dofs = impl_->op.skeleton_dofs();
-                Matrix A_GG_copy = *impl_->op.reduced_matrix();
 
-                auto s = const_local_view_device(*impl_->boolean_selector);
+            ok = impl_->solver->solve(impl_->op, impl_->op.righthand_side(), x_G);
 
-                IndexSet idx;
-                idx.reserve(skeleton_dofs.size());
-
-                std::size_t n = skeleton_dofs.size();
-
-                for (std::size_t i = 0; i < n; ++i) {
-                    auto dof = skeleton_dofs[i];
-                    if (s.get(dof) > 0) {
-                        idx.push_back(i);
-                    }
-                }
-
-                A_GG_copy.set_zero_rows(idx, 1);
-
-                auto prec = std::make_shared<Factorization<Matrix, Vector>>();
-                prec->update(std::make_shared<Matrix>(std::move(A_GG_copy)));
-
-                Vector prec_residual(layout(impl_->op.righthand_side()), 0);
-                prec->apply(impl_->op.righthand_side(), prec_residual);
-
-                auto composite_op = utopia::mult<Vector>(prec, make_ref(impl_->op));
-                ok = impl_->solver->solve(*composite_op, prec_residual, x_G);
-
-            } else
-#endif
-            { ok = impl_->solver->solve(impl_->op, impl_->op.righthand_side(), x_G); }
+            auto mprgp = std::dynamic_pointer_cast<MPRGP<Matrix, Vector>>(impl_->solver);
+            if (mprgp) {
+                auto multigrid = std::dynamic_pointer_cast<SkeletonMultigrid>(mprgp->face_preconditioner());
+                if (multigrid) multigrid->report_iterations(mprgp->solution_status().iterates);
+            }
 
             impl_->op.finalize(x_G, x);
         }
@@ -199,6 +174,11 @@ namespace utopia {
             }
 
             impl_->op.initialize(op);
+
+            auto mprgp = std::dynamic_pointer_cast<MPRGP<Matrix, Vector>>(impl_->solver);
+            if (mprgp) {
+                mprgp->set_face_preconditioner(impl_->use_preconditioner ? impl_->op.create_preconditioner() : nullptr);
+            }
         }
 
         init_memory(row_layout(*op));
@@ -222,6 +202,11 @@ namespace utopia {
                      // FIXME
                      // UTOPIA_LAMBDA(const SizeType i)
                      [&](const SizeType i) { selection[i] = selector_view.get(i) > 0; });
+    }
+
+    template <class Matrix, class Vector, int Backend>
+    void BDDQPSolver<Matrix, Vector, Backend>::set_near_null_space(const std::vector<std::shared_ptr<Vector>> &modes) {
+        impl_->op.set_near_null_space(modes);
     }
 
     template <class Matrix, class Vector, int Backend>

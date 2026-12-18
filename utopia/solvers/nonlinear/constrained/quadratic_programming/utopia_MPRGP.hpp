@@ -1,6 +1,9 @@
 #ifndef UTOPIA_CONSTRAINT_QP_MPRGP
 #define UTOPIA_CONSTRAINT_QP_MPRGP
 
+#include <cmath>
+#include <limits>
+#include <memory>
 #include <string>
 #include "utopia_Algorithms.hpp"
 #include "utopia_Allocations.hpp"
@@ -8,9 +11,29 @@
 #include "utopia_DeviceView.hpp"
 #include "utopia_For.hpp"
 #include "utopia_QPSolver.hpp"
+#include "utopia_TrivialPreconditioners.hpp"
+#include "utopia_make_unique.hpp"
 
 namespace utopia {
 
+    /**
+     * @brief Modified Proportioning with Reduced Gradient Projections for bound-constrained quadratic programs.
+     *
+     * Two independent ways of using a preconditioner are available:
+     *
+     * 1) set_preconditioner: the preconditioner is used as a bound-aware smoothing step on the iterate
+     *    (see PMPRGP), or just for the initial guess.
+     *
+     * 2) set_face_preconditioner: the conjugate gradient steps are preconditioned in the current face, i.e., the
+     *    direction is built from z = P M^{-1} P phi, where phi is the free gradient and P drops the active
+     *    components. If M is symmetric positive definite the conjugacy is preserved, the iterates stay feasible, and
+     *    the stopping criterion does not change (it is always based on the projected gradient).
+     *
+     * Boundary conditions are typically imposed by changing only the rows of the matrix, which is then not symmetric.
+     * When the matrix is available (solve with a matrix, or update and apply), the values of these dofs are set in the
+     * initial guess. Their gradient is zero in all iterations, hence only the symmetric part of the matrix is used.
+     * This is not possible in the matrix-free case, where the operator has to be symmetric.
+     */
     template <class Matrix, class Vector>
     class MPRGP : public OperatorBasedQPSolver<Matrix, Vector> {
         using Scalar = typename Traits<Vector>::Scalar;
@@ -32,6 +55,7 @@ namespace utopia {
             in.get("power_method_max_it", power_method_max_it_);
             in.get("hardik_variant", hardik_variant_);
             in.get("use_right_preconditioner", use_right_preconditioner_);
+            in.get("use_diagonal_scaling", use_diagonal_scaling_);
         }
 
         void print_usage(std::ostream &os) const override {
@@ -39,9 +63,49 @@ namespace utopia {
             this->print_param_usage(os, "eig_comp_tol", "double", "Tolerance of eigen solver.", "1e-1");
             this->print_param_usage(
                 os, "power_method_max_it", "int", "Maximum number of iterations used inside of power method.", "10");
+            this->print_param_usage(
+                os,
+                "use_diagonal_scaling",
+                "bool",
+                "Precondition the conjugate gradient steps with the inverse of the matrix diagonal.",
+                "false");
         }
 
-        MPRGP *clone() const override { return new MPRGP(*this); }
+        MPRGP *clone() const override {
+            auto ret = utopia::make_unique<MPRGP>(*this);
+            // The face preconditioner depends on the operator, hence it is not shared with the clone.
+            ret->face_preconditioner_ = nullptr;
+            return ret.release();
+        }
+
+        /// The preconditioner has to be symmetric positive definite and up-to-date with the operator.
+        void set_face_preconditioner(const std::shared_ptr<Preconditioner<Vector>> &preconditioner) {
+            face_preconditioner_ = preconditioner;
+        }
+
+        const std::shared_ptr<Preconditioner<Vector>> &face_preconditioner() const { return face_preconditioner_; }
+
+        void update(const std::shared_ptr<const Matrix> &op) override {
+            Super::update(op);
+
+            if (use_diagonal_scaling_) {
+                auto preconditioner = std::make_shared<InvDiagPreconditioner<Matrix, Vector>>();
+                preconditioner->update(op);
+                set_face_preconditioner(preconditioner);
+            }
+
+            find_constrained_rows(*op);
+        }
+
+        bool solve(const Matrix &A, const Vector &rhs, Vector &x) override {
+            update(make_ref(A));
+            return apply(rhs, x);
+        }
+
+        bool apply(const Vector &rhs, Vector &x) override {
+            set_constrained_values(rhs, x);
+            return Super::apply(rhs, x);
+        }
 
         void update(const Operator<Vector> &A) override {
             UTOPIA_TRACE_REGION_BEGIN("MPRGP::update");
@@ -55,7 +119,7 @@ namespace utopia {
         }
 
         bool solve(const Operator<Vector> &A, const Vector &rhs, Vector &x) override {
-            UTOPIA_TRACE_REGION_BEGIN("MPRGP::solve(...)");
+            UTOPIA_TRACE_SCOPE("MPRGP::solve(...)");
 
             if (this->verbose()) {
                 this->init_solver("MPRGP comm_size: " + std::to_string(rhs.comm().size()), {"it", "|| g ||", "|| g/g_0 ||"});
@@ -86,18 +150,18 @@ namespace utopia {
             auto lb = box.lower_bound();
 
             const Scalar gamma = 1.0;
-            Scalar alpha_bar = 1;
-            if (!hardik_variant_) {
-                alpha_bar = 1.95 / this->power_method(A);
-            }
 
-            Scalar pAp, beta_beta, fi_fi, gp_dot, g_betta, beta_Abeta;
+            // Fixed step-length of the expansion step. It is computed only if needed, since the estimate of the largest
+            // eigenvalue costs several applications of the operator.
+            Scalar alpha_bar = -1;
+
+            Scalar pAp, beta_beta, fi_fi, gp_dot, g_betta, beta_Abeta, d_Ap;
 
             SizeType it = 0;
             bool converged = false;
             Scalar gnorm = -1, gnorm0 = -1;
 
-            Scalar alpha_cg, alpha_f, beta_sc;
+            Scalar alpha_cg, alpha_f;
 
             assert(lb);
             assert(ub);
@@ -117,12 +181,18 @@ namespace utopia {
             this->get_fi(x, g, *lb, *ub, fi);
             this->get_beta(x, g, *lb, *ub, beta);
 
-            gp = fi + beta;
-            p = fi;
+            // Search direction before conjugation: (preconditioned) free gradient
+            const Vector &d = face_preconditioner_ ? z : fi;
+
+            precondition_in_face(x, *lb, *ub);
+            p = d;
 
             dots(beta, beta, beta_beta, fi, fi, fi_fi);
 
             while (!converged) {
+                // If true the next direction is conjugated with the current one, otherwise we restart
+                bool conjugate = false;
+
                 if (beta_beta <= (gamma * gamma * fi_fi)) {
                     A.apply(p, Ap);
 
@@ -135,6 +205,7 @@ namespace utopia {
 
                     alpha_cg = gp_dot / pAp;
                     alpha_f = get_alpha_f(x, p, *lb, *ub, help_f1, help_f2);
+                    conjugate = alpha_cg <= alpha_f;
 
                     if (hardik_variant_) {
                         x -= alpha_cg * p;
@@ -144,84 +215,70 @@ namespace utopia {
                             preconditioner->apply(rhs, x);
                         }
 
-                        if (alpha_cg <= alpha_f) {
+                        if (conjugate) {
                             if (rprecond) {
                                 A.apply(x, g);
                                 g -= rhs;
                             } else {
                                 g -= alpha_cg * Ap;
                             }
-
-                            this->get_fi(x, g, *lb, *ub, fi);
-                            beta_sc = dot(fi, Ap) / pAp;
-                            p = fi - beta_sc * p;
-
                         } else {
                             this->project(*lb, *ub, x);
                             A.apply(x, g);
                             g -= rhs;
-                            this->get_fi(x, g, *lb, *ub, p);
                         }
 
-                    } else {
-                        y = x - alpha_cg * p;
+                    } else if (conjugate) {
+                        x -= alpha_cg * p;
 
-                        if (alpha_cg <= alpha_f) {
-                            x = y;
-                            if (rprecond) {
-                                // Preconditioning 2b)
-                                preconditioner->apply(rhs, x);
-                                A.apply(x, g);
-                                g -= rhs;
-                            } else {
-                                g = g - alpha_cg * Ap;
-                            }
-
-                            this->get_fi(x, g, *lb, *ub, fi);
-                            beta_sc = dot(fi, Ap) / pAp;
-                            p = fi - beta_sc * p;
+                        if (rprecond) {
+                            // Preconditioning 2b)
+                            preconditioner->apply(rhs, x);
+                            A.apply(x, g);
+                            g -= rhs;
                         } else {
-                            x = x - alpha_f * p;
+                            g -= alpha_cg * Ap;
+                        }
+                    } else {
+                        // Expansion step: go to the boundary of the face, then projected gradient with fixed step
+                        x -= alpha_f * p;
+                        g -= alpha_f * Ap;
 
-                            // if (rprecond) {
-                            //     // Preconditioning 2c)
-                            //     preconditioner->apply(rhs, x);
-                            //     A.apply(x, g);
-                            //     g -= rhs;
-                            // } else {
-                            g = g - alpha_f * Ap;
-                            // }
+                        if (alpha_bar < 0) {
+                            // Uses fi, help_f1, and help_f2 as buffers
+                            alpha_bar = 1.95 / this->power_method(A);
+                        }
 
-                            this->get_fi(x, g, *lb, *ub, fi);
+                        this->get_fi(x, g, *lb, *ub, fi);
 
+                        if (rprecond) {
                             help_f1 = x - (alpha_bar * fi);
                             this->project(help_f1, *lb, *ub, x);
 
-                            if (rprecond) {
-                                // Preconditioning 2.1c)
-                                preconditioner->apply(rhs, x);
-                            }
-
+                            // Preconditioning 2.1c)
+                            preconditioner->apply(rhs, x);
                             A.apply(x, Ax);
                             g = Ax - rhs;
-                            this->get_fi(x, g, *lb, *ub, p);
+                        } else {
+                            projected_gradient_step(A, *lb, *ub, x, alpha_bar);
                         }
                     }
                 } else {
+                    // Proportioning step
                     A.apply(beta, Abeta);
 
                     dots(g, beta, g_betta, beta, Abeta, beta_Abeta);
                     // detecting negative curvature
                     if (beta_Abeta <= 0.0) {
                         if (this->verbose()) {
-                            PrintInfo::print_iter_status(it, {gnorm, gnorm/gnorm0});
+                            PrintInfo::print_iter_status(it, {gnorm, gnorm / gnorm0});
                         }
 
                         return true;
                     }
 
                     alpha_cg = g_betta / beta_Abeta;
-                    x = x - alpha_cg * beta;
+                    x -= alpha_cg * beta;
 
                     if (rprecond) {
                         // Preconditioning 3)
@@ -229,36 +286,82 @@ namespace utopia {
                         A.apply(x, g);
                         g -= rhs;
                     } else {
-                        g = g - alpha_cg * Abeta;
+                        g -= alpha_cg * Abeta;
                     }
-
-                    this->get_fi(x, g, *lb, *ub, p);
                 }
 
                 this->get_fi(x, g, *lb, *ub, fi);
                 this->get_beta(x, g, *lb, *ub, beta);
+                precondition_in_face(x, *lb, *ub);
 
-                gp = fi + beta;
+                // All the scalar products are computed with one global reduction
+                if (conjugate) {
+                    dots(beta, beta, beta_beta, fi, fi, fi_fi, d, Ap, d_Ap);
+                    p = d - (d_Ap / pAp) * p;
+                } else {
+                    dots(beta, beta, beta_beta, fi, fi, fi_fi);
+                    p = d;
+                }
 
-                dots(beta, beta, beta_beta, fi, fi, fi_fi, gp, gp, gnorm);
+                // The free and the chopped gradient have disjoint supports
+                gnorm = std::sqrt(beta_beta + fi_fi);
 
-                gnorm = std::sqrt(gnorm);
-                
-                if(it == 0) {
+                if (it == 0) {
                     gnorm0 = gnorm;
                 }
 
                 it++;
 
                 if (this->verbose()) {
-                    PrintInfo::print_iter_status(it, {gnorm, gnorm/gnorm0});
+                    PrintInfo::print_iter_status(it, {gnorm, gnorm / gnorm0});
                 }
 
-                converged = this->check_convergence(it, gnorm, gnorm/gnorm0, 1);
+                converged = this->check_convergence(it, gnorm, gnorm / gnorm0, 1);
             }
 
-            UTOPIA_TRACE_REGION_END("MPRGP::solve(...)");
             return converged;
+        }
+
+        /// The constrained rows have only the diagonal entry
+        void find_constrained_rows(const Matrix &A) {
+            UTOPIA_TRACE_SCOPE("MPRGP::find_constrained_rows");
+
+            const Scalar off_diag_tol = std::numeric_limits<Scalar>::epsilon();
+
+            n_off_diag_.zeros(row_layout(A));
+            matrix_diag_.zeros(row_layout(A));
+            A.build_diag(matrix_diag_);
+
+            auto d_n_off_diag = view_device(n_off_diag_);
+
+            A.read(UTOPIA_LAMBDA(const SizeType &i, const SizeType &j, const Scalar &value) {
+                if (i != j && device::abs(value) > off_diag_tol) {
+                    d_n_off_diag.atomic_add(i, 1.);
+                }
+            });
+        }
+
+        /// Number of nonzero off-diagonal entries in each row of the matrix. It is zero for the constrained rows.
+        const Vector &n_off_diag() const { return n_off_diag_; }
+
+        void set_constrained_values(const Vector &rhs, Vector &x) const {
+            if (empty(x)) {
+                x.zeros(layout(rhs));
+            }
+
+            auto d_n_off_diag = const_local_view_device(n_off_diag_);
+            auto d_diag = const_local_view_device(matrix_diag_);
+            auto d_rhs = const_local_view_device(rhs);
+            auto d_x = local_view_device(x);
+
+            parallel_for(
+                local_range_device(x), UTOPIA_LAMBDA(const SizeType i) {
+                    const Scalar di = d_diag.get(i);
+
+                    if (d_n_off_diag.get(i) == 0. && di != 0.) {
+                        d_x.set(i, d_rhs.get(i) / di);
+                    }
+                });
         }
 
         void set_eig_comp_tol(const Scalar &eps_eig_est) { eps_eig_est_ = eps_eig_est; }
@@ -347,7 +450,73 @@ namespace utopia {
             }
         }
 
+        /// z = P M^{-1} fi, where P sets to zero the components that are at the bounds (fi is zero there).
+        void precondition_in_face(const Vector &x, const Vector &lb, const Vector &ub) {
+            if (!face_preconditioner_) return;
+
+            UTOPIA_TRACE_SCOPE("MPRGP::precondition_in_face");
+
+            face_preconditioner_->apply(fi, z);
+
+            auto d_lb = const_local_view_device(lb);
+            auto d_ub = const_local_view_device(ub);
+            auto d_x = const_local_view_device(x);
+            auto d_z = local_view_device(z);
+
+            parallel_for(
+                local_range_device(z), UTOPIA_LAMBDA(const SizeType i) {
+                    const Scalar xi = d_x.get(i);
+
+                    if (!(d_lb.get(i) < xi && xi < d_ub.get(i))) {
+                        d_z.set(i, Scalar(0.0));
+                    }
+                });
+        }
+
     private:
+        /**
+         * x_new = P(x - alpha * fi), and g is updated accordingly.
+         *
+         * The power method provides a lower bound of the largest eigenvalue, hence alpha might be too long, and the
+         * iteration diverges. The Rayleigh quotient of each step s = x_new - x is also a lower bound, which is used for
+         * improving alpha. If the energy increases the step is repeated. This can only happen with
+         * alpha > 2 / rayleigh_quotient, hence alpha becomes shorter each time.
+         *
+         * Uses help_f1, help_f2, and Ax as buffers.
+         */
+        void projected_gradient_step(const Operator<Vector> &A,
+                                     const Vector &lb,
+                                     const Vector &ub,
+                                     Vector &x,
+                                     Scalar &alpha) {
+            const Scalar safety_factor = 1.95;
+
+            help_f2 = x;
+
+            while (true) {
+                help_f1 = help_f2 - (alpha * fi);
+                this->project(help_f1, lb, ub, x);
+
+                help_f1 = x - help_f2;
+                A.apply(help_f1, Ax);
+
+                Scalar s_s, s_As, g_s;
+                dots(help_f1, help_f1, s_s, help_f1, Ax, s_As, g, help_f1, g_s);
+
+                // Change of the energy. It is computed from the step to avoid cancellation.
+                const bool decreased = g_s + 0.5 * s_As <= 0;
+
+                if (s_As * alpha > safety_factor * s_s) {
+                    alpha = safety_factor * s_s / s_As;
+                }
+
+                // The negation handles also NaN
+                if (decreased || !(s_s > 0) || !(s_As > 0)) break;
+            }
+
+            g += Ax;
+        }
+
         Scalar power_method(const Operator<Vector> &A) {
             UTOPIA_TRACE_SCOPE("MPRGP::power_method");
 
@@ -359,13 +528,14 @@ namespace utopia {
             bool converged = false;
             Scalar gnorm, lambda = 0.0, lambda_old;
 
+            A.apply(help_f2, help_f1);
+
             while (!converged) {
-                help_f1 = help_f2;
-                A.apply(help_f1, help_f2);
-                help_f2 = Scalar(1.0 / Scalar(norm2(help_f2))) * help_f2;
+                help_f2 = Scalar(1.0 / Scalar(norm2(help_f1))) * help_f1;
 
                 lambda_old = lambda;
 
+                // This product is used for both the Rayleigh quotient and the next iterate
                 A.apply(help_f2, help_f1);
                 lambda = dot(help_f2, help_f1);
 
@@ -392,9 +562,8 @@ namespace utopia {
 
             fi.zeros(layout);
             beta.zeros(layout);
-            gp.zeros(layout);
             p.zeros(layout);
-            y.zeros(layout);
+            z.zeros(layout);
             Ap.zeros(layout);
             Abeta.zeros(layout);
             Ax.zeros(layout);
@@ -407,7 +576,10 @@ namespace utopia {
         }
 
     private:
-        Vector fi, beta, gp, p, y, Ap, Abeta, Ax, g, help_f1, help_f2;
+        Vector fi, beta, p, z, Ap, Abeta, Ax, g, help_f1, help_f2;
+
+        // Description of the rows with linear constraints
+        Vector n_off_diag_, matrix_diag_;
 
         Scalar eps_eig_est_;
         SizeType power_method_max_it_;
@@ -417,6 +589,9 @@ namespace utopia {
 
         bool hardik_variant_{false};
         bool use_right_preconditioner_{true};
+        bool use_diagonal_scaling_{false};
+
+        std::shared_ptr<Preconditioner<Vector>> face_preconditioner_;
     };
 }  // namespace utopia
 

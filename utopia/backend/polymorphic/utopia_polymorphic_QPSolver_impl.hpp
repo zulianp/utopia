@@ -23,6 +23,7 @@
 #include "utopia_petsc_BDDQPSolver.hpp"
 #include "utopia_petsc_Factorizations.hpp"
 #include "utopia_petsc_LinearSolvers.hpp"
+#include "utopia_petsc_MultigridMPRGP.hpp"
 #include "utopia_petsc_PMPRGP.hpp"
 #include "utopia_petsc_RowView.hpp"
 #include "utopia_petsc_SemismoothNewton.hpp"
@@ -140,6 +141,7 @@ namespace utopia {
                 register_solver<PetscBDDQPSolver>("petsc", "bdd");
                 register_solver<PetscLogBarrierQPMultigrid>("petsc", "logbarrier_mg");
                 register_solver<PetscPMPRGP>("any", "pmprgp");
+                register_solver<utopia::MultigridMPRGP>("petsc", "mprgp_multigrid");
 
 #ifdef UTOPIA_ENABLE_BLAS
                 using PetscRASPatchSmoother = utopia::RASPatchSmoother<Matrix, utopia::BlasMatrix<Scalar>>;
@@ -244,6 +246,12 @@ namespace utopia {
     void OmniQPSolver<Matrix, Vector>::set_selection(const std::shared_ptr<Vector> &selection) {
         assert(impl_);
         impl_->set_selection(selection);
+    }
+
+    template <class Matrix, class Vector>
+    void OmniQPSolver<Matrix, Vector>::set_near_null_space(const std::vector<std::shared_ptr<Vector>> &modes) {
+        assert(impl_);
+        impl_->set_near_null_space(modes);
     }
 
     template <class Matrix, class Vector>

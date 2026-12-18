@@ -20,6 +20,10 @@ namespace utopia {
         virtual void transform(const Vector &in, Vector &out) = 0;
         virtual void inverse_transform(const Vector &in, Vector &out) = 0;
 
+        /// Transformation of a displacement, i.e., the inverse of inverse_transform. The same as transform if the
+        /// transformation is orthogonal.
+        virtual void transform_displacement(const Vector &in, Vector &out) { transform(in, out); }
+
         virtual std::shared_ptr<Matrix> orthogonal_transformation() { return nullptr; }
         virtual std::shared_ptr<Matrix> mass_matrix() { return nullptr; }
 
