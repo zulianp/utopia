@@ -53,6 +53,8 @@ namespace utopia {
          *              previous one (default empty: no groups). With "1" the modes of each process are coupled over
          *              all processes.
          * verbose:     print the number of coarse functions and the time of the setup
+         * profile:     time each phase of each level in the application (restriction, waiting for the group, sum,
+         *              solve, prolongation), with an additional barrier per level with groups (default false)
          */
         void read(Input &in) override;
 

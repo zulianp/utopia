@@ -297,6 +297,7 @@ namespace utopia {
         std::string groups;
         std::string combination{"additive"};
         bool verbose{false};
+        bool profile{false};
 
         // Multiplicative combination
         std::shared_ptr<PetscMatrix> S_Z;
@@ -316,6 +317,7 @@ namespace utopia {
         in.get("groups", impl_->groups);
         in.get("combination", impl_->combination);
         in.get("verbose", impl_->verbose);
+        in.get("profile", impl_->profile);
 
         if (impl_->combination != "additive" && impl_->combination != "multiplicative") {
             Utopia::Abort("SkeletonCoarseSpace: combination must be additive or multiplicative");
@@ -328,6 +330,7 @@ namespace utopia {
         ptr->impl_->groups = impl_->groups;
         ptr->impl_->combination = impl_->combination;
         ptr->impl_->verbose = impl_->verbose;
+        ptr->impl_->profile = impl_->profile;
         return ptr;
     }
 
@@ -835,28 +838,52 @@ namespace utopia {
         const int n_rows = rhs.local_size();
 
         // Coarse correction: s += sign * Q r, the coefficients are kept in each level's buffer
+        // With profile, each phase of each level is timed, and a barrier before the sum separates the waiting for
+        // the other processes of the group from the communication itself
+        const bool profile = impl.profile;
+        auto begin = [&](const char *phase, const Impl::Level &l) {
+            if (profile) UTOPIA_TRACE_REGION_BEGIN(std::string("SkeletonCoarseSpace::") + phase + "(" + l.name + ")");
+        };
+        auto end = [&]() {
+            if (profile) UTOPIA_TRACE_REGION_END("");
+        };
+
         auto coarse_correction = [&](const PetscScalar *r, PetscScalar *s, const double sign) {
             for (auto &l : impl.levels) {
                 if (l.n == 0) continue;
 
+                begin("restrict", l);
                 std::fill(l.buffer.begin(), l.buffer.end(), 0.);
                 for (int i = 0; i < n_rows; ++i) {
                     for (int k = l.rowptr[i]; k < l.rowptr[i + 1]; ++k) {
                         l.buffer[l.colidx[k]] += l.values[k] * r[i];
                     }
                 }
+                end();
 
                 if (l.comm != MPI_COMM_SELF) {
+                    if (profile) {
+                        begin("wait", l);
+                        MPI_Barrier(l.comm);
+                        end();
+                    }
+
+                    begin("allreduce", l);
                     MPI_Allreduce(MPI_IN_PLACE, l.buffer.data(), l.n, MPI_DOUBLE, MPI_SUM, l.comm);
+                    end();
                 }
 
+                begin("solve", l);
                 cholesky_solve(l.n, l.factor, l.buffer.data());
+                end();
 
+                begin("prolong", l);
                 for (int i = 0; i < n_rows; ++i) {
                     for (int k = l.rowptr[i]; k < l.rowptr[i + 1]; ++k) {
                         s[i] += sign * l.values[k] * l.buffer[l.colidx[k]];
                     }
                 }
+                end();
             }
         };
 
