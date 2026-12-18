@@ -931,8 +931,12 @@ namespace utopia {
 #endif  // UTOPIA_ENABLE_METIS
 
             for (int num_blocks : blocks) {
-                for (std::string groups : {"", "1", "1,2"}) {
-                    for (std::string combination : {"additive", "multiplicative"}) {
+                for (std::string groups : {"", "1", "1,2", "socket", "1,socket,node"}) {
+                    // The exchanges of the additive combination give the same preconditioner, up to rounding
+                    for (std::string variant : {"additive auto", "additive allgather", "additive allreduce",
+                                                "multiplicative allreduce"}) {
+                        const std::string combination = variant.substr(0, variant.find(' '));
+                        const std::string exchange = variant.substr(variant.find(' ') + 1);
                         const bool block_modes = groups != "1";
                         auto inner_solver = std::make_shared<MPRGP<Matrix, Vector>>();
                         BDDQPSolver<Matrix, Vector> solver(inner_solver);
@@ -945,6 +949,7 @@ namespace utopia {
                                                        param_list(param("groups", groups),
                                                                   param("block_modes", block_modes),
                                                                   param("combination", combination),
+                                                                  param("exchange", exchange),
                                                                   param("verbose", verbose))),
                                                  param("inner_solver",
                                                        param_list(param("atol", 1e-11),
@@ -961,7 +966,7 @@ namespace utopia {
 
                         if (verbose && A.comm().rank() == 0) {
                             utopia::out() << "BDD coarse, blocks " << num_blocks << ", groups \"" << groups
-                                          << "\", block modes " << block_modes << ", " << combination << ": "
+                                          << "\", block modes " << block_modes << ", " << variant << ": "
                                           << inner_solver->solution_status().iterates << " iterations\n";
                         }
                     }

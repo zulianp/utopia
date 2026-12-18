@@ -49,11 +49,19 @@ namespace utopia {
         /**
          * block_modes: coarse functions for the blocks of each process (default true)
          * combination: additive (default) or multiplicative
-         * groups:      sizes of the groups of processes, separated by commas, increasing, each one a multiple of the
-         *              previous one (default empty: no groups). With "1" the modes of each process are coupled over
-         *              all processes.
+         * groups:      the levels of groups of processes, separated by commas: a number of consecutive processes,
+         *              socket (the processes on the cores of one NUMA node, which is a socket on Alps; needs the
+         *              processes bound to cores) or node (the processes sharing memory). Each group has to lie within
+         *              one group of the next level (default empty: no groups). With "1" the modes of each process are
+         *              coupled over all processes, with "1,socket,node" within sockets, then sockets within nodes, then
+         *              nodes over all processes.
          * verbose:     print the number of coarse functions and the time of the setup
-         * profile:     time each phase of each level in the application (restriction, waiting for the group, sum,
+         * exchange:    of the levels with groups, additive combination only. auto (default): within a node through
+         *              shared memory (one barrier per application), otherwise an allgather of the entries of the
+         *              coarse functions of each process, if they are fewer than twice the coarse problem; allgather:
+         *              never shared memory; allreduce: sum of the whole right-hand side, every process solves the
+         *              whole coarse problem
+         * profile:     time each phase of each level in the application (restriction, waiting for the group, exchange,
          *              solve, prolongation), with an additional barrier per level with groups (default false)
          */
         void read(Input &in) override;

@@ -10,6 +10,11 @@
 
 #include <algorithm>
 #include <functional>
+
+#ifdef __linux__
+#include <sched.h>
+#include <unistd.h>
+#endif
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -243,15 +248,68 @@ namespace utopia {
             return labels;
         }
 
-        std::vector<int> parse_sizes(const std::string &str) {
-            std::vector<int> sizes;
+        /// A level of groups: consecutive processes (size > 0), or the processes of a socket or of a node (size 0)
+        struct GroupSpec {
+            std::string kind;  // ranks, socket or node
+            int size{0};
+        };
+
+        std::vector<GroupSpec> parse_groups(const std::string &str) {
+            std::vector<GroupSpec> specs;
             std::stringstream ss(str);
             std::string item;
             while (std::getline(ss, item, ',')) {
-                if (item.find_first_not_of(" \t") == std::string::npos) continue;
-                sizes.push_back(std::stoi(item));
+                const auto first = item.find_first_not_of(" \t");
+                if (first == std::string::npos) continue;
+                item = item.substr(first, item.find_last_not_of(" \t") - first + 1);
+                if (item == "socket" || item == "node") {
+                    specs.push_back({item, 0});
+                } else {
+                    specs.push_back({"ranks", std::stoi(item)});
+                }
             }
-            return sizes;
+            return specs;
+        }
+
+        /// NUMA node of the core this process runs on, -1 if unknown. On Alps each Grace socket is one NUMA node.
+        /// Meaningful only if the processes are bound to cores (e.g., srun --cpu-bind=cores).
+        int numa_node_of_this_process() {
+#ifdef __linux__
+            const int cpu = sched_getcpu();
+            if (cpu < 0) return -1;
+            for (int node = 0; node < 1024; ++node) {
+                const std::string path =
+                    "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/node" + std::to_string(node);
+                if (access(path.c_str(), F_OK) == 0) return node;
+            }
+#endif
+            return -1;
+        }
+
+        /// Color of this process in the groups of a level: consecutive ranks, or its socket or node
+        int group_color(const GroupSpec &spec, MPI_Comm comm) {
+            int rank = 0;
+            MPI_Comm_rank(comm, &rank);
+            if (spec.kind == "ranks") return rank / spec.size;
+
+            MPI_Comm node = MPI_COMM_NULL;
+            MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &node);
+            int node_color = rank;
+            MPI_Allreduce(&rank, &node_color, 1, MPI_INT, MPI_MIN, node);
+            MPI_Comm_free(&node);
+            if (spec.kind == "node") return node_color;
+
+            const int numa = numa_node_of_this_process();
+            int unknown = numa < 0, any_unknown = 0;
+            MPI_Allreduce(&unknown, &any_unknown, 1, MPI_INT, MPI_MAX, comm);
+            if (any_unknown) {
+                if (rank == 0) {
+                    utopia::err() << "SkeletonCoarseSpace: the socket of some processes is unknown (not bound to cores, "
+                                     "or not Linux), sockets are treated as nodes\n";
+                }
+                return node_color;
+            }
+            return node_color * 1024 + numa;
         }
 
     }  // namespace
@@ -276,11 +334,113 @@ namespace utopia {
             int own_count{0};
             int column_offset{-1};
 
+            // Exchange of a level with groups (additive combination). allreduce: the whole right-hand side is summed
+            // and every process solves the whole coarse problem. allgather and shared: each process passes only the
+            // entries of the coarse functions with support on its rows (own_ids), and computes only their
+            // coefficients, with the rows of the inverse of the coarse matrix. shared: through a window in shared
+            // memory, with one barrier per application, if the group lies within one node.
+            enum class Exchange { allreduce, allgather, shared };
+            Exchange exchange{Exchange::allreduce};
+            std::vector<int> own_ids;        // coarse unknowns with support on the rows of this process
+            std::vector<int> compact;        // colidx as positions in own_ids
+            std::vector<double> inv_cols;    // inv(A_l)(own_ids, :), column-major: inv_cols[j * own + a]
+            std::vector<int> all_ids;        // own_ids of all processes of the group, concatenated
+            std::vector<int> counts, displs;
+            int total{0};
+            std::vector<double> w, c, gathered;
+            MPI_Win win{MPI_WIN_NULL};
+            double *slots{nullptr};          // two buffers of total entries, alternating between applications
+            int parity{0};
+
             void free_comm() {
+                if (win != MPI_WIN_NULL) {
+                    MPI_Win_unlock_all(win);
+                    MPI_Win_free(&win);
+                    slots = nullptr;
+                }
                 if (comm != MPI_COMM_SELF && comm != MPI_COMM_NULL) MPI_Comm_free(&comm);
                 comm = MPI_COMM_SELF;
             }
         };
+
+        /**
+         * Compact exchange for a level with groups: the coarse unknowns of this process, the rows of the inverse of
+         * the coarse matrix for them, and the window in shared memory if allowed and the group lies within one node.
+         * Falls back to the allreduce if the compact entries of all processes outnumber the coarse problem.
+         */
+        static void setup_exchange(Level &l, const bool allow_shared) {
+            int cc_rank = 0, cc_size = 1;
+            MPI_Comm_rank(l.comm, &cc_rank);
+            MPI_Comm_size(l.comm, &cc_size);
+
+            l.own_ids = l.colidx;
+            std::sort(l.own_ids.begin(), l.own_ids.end());
+            l.own_ids.erase(std::unique(l.own_ids.begin(), l.own_ids.end()), l.own_ids.end());
+            const int own = int(l.own_ids.size());
+
+            l.counts.assign(cc_size, 0);
+            MPI_Allgather(&own, 1, MPI_INT, l.counts.data(), 1, MPI_INT, l.comm);
+            l.displs.assign(cc_size + 1, 0);
+            for (int r = 0; r < cc_size; ++r) l.displs[r + 1] = l.displs[r] + l.counts[r];
+            l.total = l.displs[cc_size];
+
+            int shared = 0;
+            if (allow_shared) {
+                MPI_Comm node = MPI_COMM_NULL;
+                MPI_Comm_split_type(l.comm, MPI_COMM_TYPE_SHARED, cc_rank, MPI_INFO_NULL, &node);
+                int node_size = 0;
+                MPI_Comm_size(node, &node_size);
+                MPI_Comm_free(&node);
+                shared = node_size == cc_size;
+                MPI_Allreduce(MPI_IN_PLACE, &shared, 1, MPI_INT, MPI_MIN, l.comm);
+            }
+
+            // Not worth it if the processes share most of their unknowns (e.g., one group spread over many processes)
+            if (!shared && l.total > 2 * l.n) {
+                l.exchange = Level::Exchange::allreduce;
+                return;
+            }
+
+            l.all_ids.resize(l.total);
+            MPI_Allgatherv(l.own_ids.data(), own, MPI_INT, l.all_ids.data(), l.counts.data(), l.displs.data(), MPI_INT,
+                           l.comm);
+
+            l.compact.resize(l.colidx.size());
+            for (std::size_t k = 0; k < l.colidx.size(); ++k) {
+                l.compact[k] = int(std::lower_bound(l.own_ids.begin(), l.own_ids.end(), l.colidx[k]) - l.own_ids.begin());
+            }
+
+            // Rows of the inverse (symmetric), from the factor
+            l.inv_cols.assign(std::size_t(l.n) * own, 0.);
+            std::vector<double> e(l.n);
+            for (int a = 0; a < own; ++a) {
+                std::fill(e.begin(), e.end(), 0.);
+                e[l.own_ids[a]] = 1.;
+                cholesky_solve(l.n, l.factor, e.data());
+                for (int j = 0; j < l.n; ++j) l.inv_cols[std::size_t(j) * own + a] = e[j];
+            }
+
+            l.w.resize(own);
+            l.c.resize(own);
+
+            if (shared) {
+                double *base = nullptr;
+                const MPI_Aint bytes = cc_rank == 0 ? MPI_Aint(2) * l.total * sizeof(double) : 0;
+                MPI_Win_allocate_shared(bytes, sizeof(double), MPI_INFO_NULL, l.comm, &base, &l.win);
+                MPI_Aint size = 0;
+                int unit = 0;
+                MPI_Win_shared_query(l.win, 0, &size, &unit, &l.slots);
+                MPI_Win_lock_all(MPI_MODE_NOCHECK, l.win);
+                l.exchange = Level::Exchange::shared;
+            } else {
+                l.gathered.resize(l.total);
+                l.exchange = Level::Exchange::allgather;
+            }
+
+            // The factor is not needed anymore
+            l.factor.clear();
+            l.factor.shrink_to_fit();
+        }
 
         ~Impl() { clear(); }
 
@@ -298,6 +458,7 @@ namespace utopia {
         std::string combination{"additive"};
         bool verbose{false};
         bool profile{false};
+        std::string exchange{"auto"};
 
         // Multiplicative combination
         std::shared_ptr<PetscMatrix> S_Z;
@@ -318,6 +479,10 @@ namespace utopia {
         in.get("combination", impl_->combination);
         in.get("verbose", impl_->verbose);
         in.get("profile", impl_->profile);
+        in.get("exchange", impl_->exchange);
+        if (impl_->exchange != "auto" && impl_->exchange != "allgather" && impl_->exchange != "allreduce") {
+            Utopia::Abort("SkeletonCoarseSpace: exchange must be auto, allgather or allreduce");
+        }
 
         if (impl_->combination != "additive" && impl_->combination != "multiplicative") {
             Utopia::Abort("SkeletonCoarseSpace: combination must be additive or multiplicative");
@@ -331,6 +496,7 @@ namespace utopia {
         ptr->impl_->combination = impl_->combination;
         ptr->impl_->verbose = impl_->verbose;
         ptr->impl_->profile = impl_->profile;
+        ptr->impl_->exchange = impl_->exchange;
         return ptr;
     }
 
@@ -357,14 +523,17 @@ namespace utopia {
         const int n_skeleton = skeleton_dofs.size();
         const SizeType full_begin = matrix.row_range().begin();
 
-        std::vector<int> sizes = parse_sizes(impl_->groups);
-        for (std::size_t j = 0; j < sizes.size(); ++j) {
-            const bool ok = sizes[j] > 0 && (j == 0 || sizes[j] % sizes[j - 1] == 0);
-            if (!ok) {
-                Utopia::Abort("SkeletonCoarseSpace: groups must be positive and multiples of the previous ones: " +
-                              impl_->groups);
+        const std::vector<GroupSpec> specs = parse_groups(impl_->groups);
+        for (auto &spec : specs) {
+            if (spec.kind == "ranks" && spec.size <= 0) {
+                Utopia::Abort("SkeletonCoarseSpace: groups must be positive sizes, socket or node: " + impl_->groups);
             }
         }
+
+        // Colors of the groups of each level, then of all processes for the coupling of the last level
+        std::vector<int> colors;
+        for (auto &spec : specs) colors.push_back(group_color(spec, comm));
+        colors.push_back(0);
 
         // The modes on the skeleton, zero on the dofs with boundary conditions
         std::vector<std::vector<double>> z(n_modes, std::vector<double>(n_skeleton, 0.));
@@ -455,7 +624,7 @@ namespace utopia {
         const int n_block_functions = block_offset[n_blocks];
 
         // Group levels: orthonormal modes for each group of processes and each body in it
-        const int n_group_levels = sizes.size();
+        const int n_group_levels = specs.size();
         std::vector<std::vector<PetscInt>> group_labels(n_group_levels);
         std::vector<std::vector<std::vector<double>>> group_T(n_group_levels);
         std::vector<std::vector<int>> group_label_k(n_group_levels), group_label_offset(n_group_levels);
@@ -471,9 +640,18 @@ namespace utopia {
         local_labels.erase(std::unique(local_labels.begin(), local_labels.end()), local_labels.end());
 
         for (int j = 0; j < n_group_levels; ++j) {
-            const int coupling = j + 1 < n_group_levels ? sizes[j + 1] : size;
-            MPI_Comm_split(comm, rank / sizes[j], rank, &group_comms[j]);
-            MPI_Comm_split(comm, rank / coupling, rank, &coupling_comms[j]);
+            MPI_Comm_split(comm, colors[j], rank, &group_comms[j]);
+            MPI_Comm_split(comm, colors[j + 1], rank, &coupling_comms[j]);
+
+            // Each group has to lie within one group of the next level
+            {
+                int range[2] = {-colors[j + 1], colors[j + 1]};
+                MPI_Allreduce(MPI_IN_PLACE, range, 2, MPI_INT, MPI_MAX, group_comms[j]);
+                if (-range[0] != range[1]) {
+                    Utopia::Abort("SkeletonCoarseSpace: the groups of a level are not nested in those of the next one: " +
+                                  impl_->groups);
+                }
+            }
 
             int group_rank = 0, group_size = 1;
             MPI_Comm_rank(group_comms[j], &group_rank);
@@ -748,7 +926,7 @@ namespace utopia {
             const int own_k = own_offset < 0 ? 0 : group_k[j];
 
             Impl::Level level;
-            level.name = "groups of " + std::to_string(sizes[j]);
+            level.name = specs[j].kind == "ranks" ? "groups of " + std::to_string(specs[j].size) : specs[j].kind + "s";
             level.comm = cc;
             level.n = n;
             level.own_offset = std::max(own_offset, 0);
@@ -784,6 +962,8 @@ namespace utopia {
             MPI_Allreduce(dense.data(), level.factor.data(), n * n, MPI_DOUBLE, MPI_SUM, cc);
             ok = factorize(level) && ok;
 
+            if (!multiplicative && impl_->exchange != "allreduce") Impl::setup_exchange(level, impl_->exchange == "auto");
+
             level.buffer.resize(n);
             impl_->levels.push_back(std::move(level));
             MPI_Comm_free(&group_comms[j]);
@@ -810,7 +990,11 @@ namespace utopia {
                     ss << " " << l.name << ": " << pc.sum(SizeType(l.n)) << " functions, at most "
                        << pc.max(SizeType(l.n)) << " per process;";
                 } else {
-                    ss << " " << l.name << ": coarse problems of up to " << pc.max(SizeType(l.n)) << " unknowns;";
+                    const char *how = l.exchange == Impl::Level::Exchange::shared      ? "shared memory"
+                                      : l.exchange == Impl::Level::Exchange::allgather ? "allgather"
+                                                                                       : "allreduce";
+                    ss << " " << l.name << ": coarse problems of up to " << pc.max(SizeType(l.n)) << " unknowns ("
+                       << how << ");";
                 }
             }
             ss << "\n";
@@ -848,9 +1032,69 @@ namespace utopia {
             if (profile) UTOPIA_TRACE_REGION_END("");
         };
 
+        // Compact exchange: only the entries and coefficients of the coarse functions of this process
+        auto compact_correction = [&](Impl::Level &l, const PetscScalar *r, PetscScalar *s, const double sign) {
+            const int own = int(l.own_ids.size());
+
+            begin("restrict", l);
+            std::fill(l.w.begin(), l.w.end(), 0.);
+            for (int i = 0; i < n_rows; ++i) {
+                for (int k = l.rowptr[i]; k < l.rowptr[i + 1]; ++k) l.w[l.compact[k]] += l.values[k] * r[i];
+            }
+            end();
+
+            if (profile) {
+                begin("wait", l);
+                MPI_Barrier(l.comm);
+                end();
+            }
+
+            const double *entries = nullptr;
+            if (l.exchange == Impl::Level::Exchange::shared) {
+                begin("shared", l);
+                int cc_rank = 0;
+                MPI_Comm_rank(l.comm, &cc_rank);
+                double *slot = l.slots + std::size_t(l.parity) * l.total;
+                std::copy(l.w.begin(), l.w.end(), slot + l.displs[cc_rank]);
+                MPI_Win_sync(l.win);
+                MPI_Barrier(l.comm);
+                MPI_Win_sync(l.win);
+                entries = slot;
+                l.parity ^= 1;
+                end();
+            } else {
+                begin("allgather", l);
+                MPI_Allgatherv(l.w.data(), own, MPI_DOUBLE, l.gathered.data(), l.counts.data(), l.displs.data(),
+                               MPI_DOUBLE, l.comm);
+                entries = l.gathered.data();
+                end();
+            }
+
+            begin("solve", l);
+            std::fill(l.c.begin(), l.c.end(), 0.);
+            for (int k = 0; k < l.total; ++k) {
+                const double v = entries[k];
+                if (v == 0.) continue;
+                const double *col = &l.inv_cols[std::size_t(l.all_ids[k]) * own];
+                for (int a = 0; a < own; ++a) l.c[a] += col[a] * v;
+            }
+            end();
+
+            begin("prolong", l);
+            for (int i = 0; i < n_rows; ++i) {
+                for (int k = l.rowptr[i]; k < l.rowptr[i + 1]; ++k) s[i] += sign * l.values[k] * l.c[l.compact[k]];
+            }
+            end();
+        };
+
         auto coarse_correction = [&](const PetscScalar *r, PetscScalar *s, const double sign) {
             for (auto &l : impl.levels) {
                 if (l.n == 0) continue;
+
+                if (l.exchange != Impl::Level::Exchange::allreduce) {
+                    compact_correction(l, r, s, sign);
+                    continue;
+                }
 
                 begin("restrict", l);
                 std::fill(l.buffer.begin(), l.buffer.end(), 0.);
