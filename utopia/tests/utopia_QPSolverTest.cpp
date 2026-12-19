@@ -481,6 +481,7 @@ namespace utopia {
             UTOPIA_RUN_TEST(BDD_optimality);
             UTOPIA_RUN_TEST(Schur_galerkin);
             UTOPIA_RUN_TEST(BDD_coarse_space);
+            UTOPIA_RUN_TEST(BDD_coarse_space_nested);
             UTOPIA_RUN_TEST(BDD_coarse_space_reuse);
             UTOPIA_RUN_TEST(BDD_schur_profile);
             UTOPIA_RUN_TEST(poly_qp);
@@ -1112,6 +1113,98 @@ namespace utopia {
                                           << "\", block modes " << block_modes << ", " << variant << ": "
                                           << inner_solver->solution_status().iterates << " iterations\n";
                         }
+                    }
+                }
+            }
+        }
+
+        // One exchange for all levels gives the same preconditioner as one exchange for each level
+        void BDD_coarse_space_nested() {
+            Matrix A;
+            Vector b, upper_bound;
+            create_diffusion_2D(40, 1., A, b, upper_bound);
+
+            // Several functions per block and group: the constant and the linear functions
+            std::vector<std::shared_ptr<Vector>> modes;
+            for (int p = 0; p < 3; ++p) {
+                auto mode = std::make_shared<Vector>(layout(b), 1.);
+                auto r = range(*mode);
+                Write<Vector> write(*mode);
+                for (SizeType dof = r.begin(); dof < r.end(); ++dof) {
+                    if (p == 1) mode->set(dof, (dof % 40) / 40.);
+                    if (p == 2) mode->set(dof, (dof / 40) / 40.);
+                }
+                modes.push_back(mode);
+            }
+
+            std::vector<int> blocks{0};
+#ifdef UTOPIA_ENABLE_METIS
+            blocks.push_back(4);
+#endif  // UTOPIA_ENABLE_METIS
+
+            for (int num_blocks : blocks) {
+                for (std::string groups : {"", "1", "2", "1,2", "2,4", "1,2,4", "socket", "1,socket,node"}) {
+                    for (bool block_modes : {true, false}) {
+                        if (groups.empty() && !block_modes) continue;
+
+                        std::vector<std::shared_ptr<SkeletonCoarseSpace>> coarse;
+                        std::vector<std::shared_ptr<MPRGP<Matrix, Vector>>> inner;
+                        std::vector<SizeType> iterations;
+                        for (std::string exchange : {"allreduce", "nested"}) {
+                            auto inner_solver = std::make_shared<MPRGP<Matrix, Vector>>();
+                            BDDQPSolver<Matrix, Vector> solver(inner_solver);
+                            auto params = param_list(param("infinity", 100.),
+                                                     param("num_blocks", num_blocks),
+                                                     param("one_sided_interface", true),
+                                                     param("use_preconditioner", true),
+                                                     param("preconditioner_type", "coarse"),
+                                                     param("coarse_space",
+                                                           param_list(param("groups", groups),
+                                                                      param("block_modes", block_modes),
+                                                                      param("exchange", exchange),
+                                                                      param("verbose", verbose))),
+                                                     param("inner_solver",
+                                                           param_list(param("atol", 1e-11),
+                                                                      param("rtol", 1e-30),
+                                                                      param("stol", 1e-30),
+                                                                      param("max_it", 10000))));
+                            solver.read(params);
+                            solver.set_near_null_space(modes);
+                            solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
+
+                            Vector x(layout(b), 0.);
+                            utopia_test_assert(solver.solve(A, b, x));
+                            check_optimality(A, b, upper_bound, x, 1e-9);
+
+                            coarse.push_back(
+                                std::dynamic_pointer_cast<SkeletonCoarseSpace>(inner_solver->face_preconditioner()));
+                            utopia_test_assert(coarse.back() != nullptr);
+                            inner.push_back(inner_solver);
+                            iterations.push_back(inner_solver->solution_status().iterates);
+                        }
+
+                        // More than two applications, because two buffers alternate
+                        Scalar error = 0.;
+                        for (int k = 1; k <= 5; ++k) {
+                            Vector r(layout(*coarse[0]->inverse_diagonal()), 0.), z_reference, z;
+                            {
+                                auto rr = range(r);
+                                Write<Vector> write(r);
+                                for (SizeType i = rr.begin(); i < rr.end(); ++i) r.set(i, std::sin(Scalar(k * i + k)));
+                            }
+                            utopia_test_assert(coarse[0]->apply(r, z_reference));
+                            utopia_test_assert(coarse[1]->apply(r, z));
+                            const Scalar size = norm_infty(z_reference);
+                            z -= z_reference;
+                            error = std::max(error, Scalar(norm_infty(z)) / size);
+                        }
+
+                        if (verbose && A.comm().rank() == 0) {
+                            utopia::out() << "BDD nested, blocks " << num_blocks << ", groups \"" << groups
+                                          << "\", block modes " << block_modes << ": difference " << error << ", "
+                                          << iterations[1] << " iterations, reference " << iterations[0] << "\n";
+                        }
+                        utopia_test_assert(error < 1e-10);
                     }
                 }
             }

@@ -61,8 +61,15 @@ namespace utopia {
          *              coarse functions of each process, if they are fewer than twice the coarse problem; allgather:
          *              never shared memory; allreduce: sum of the whole right-hand side, every process solves the
          *              whole coarse problem
+         *              nested: one exchange for all levels. Each process adds up (mode times residual) over its rows
+         *              once, and the sums of a group follow from those of its processes or smaller groups. Within a
+         *              node through shared memory, without barriers: a process works on the diagonal and the blocks
+         *              until the sums of the others arrive. One process of each group, another one for each level,
+         *              adds up the sums of its group, communicates with the other nodes and computes the coefficients
+         *              of the group. The groups have to lie within a node, otherwise auto is used.
          * profile:     time each phase of each level in the application (restriction, waiting for the group, exchange,
-         *              solve, prolongation), with an additional barrier per level with groups (default false)
+         *              solve, prolongation), with an additional barrier per level with groups, except for
+         *              nested (default false)
          * reuse:       keep the coarse functions and matrices of the last setup while the skeleton and its constrained
          *              dofs stay the same on all processes, and update only the diagonal (default false). For sequences
          *              of similar matrices (e.g., Newton or contact iterations). The solution does not depend on it:
@@ -95,6 +102,9 @@ namespace utopia {
 
         /// Number of times init computed the coarse spaces instead of reusing them
         int num_setups() const;
+
+        /// The diagonal part of the last init, its layout is that of the skeleton
+        std::shared_ptr<const PetscVector> inverse_diagonal() const;
 
         /// Settings are copied, init has to be called again.
         SkeletonCoarseSpace *clone() const override;

@@ -11,12 +11,14 @@
 #include <algorithm>
 #include <functional>
 
-#ifdef __linux__
 #include <sched.h>
+#ifdef __linux__
 #include <unistd.h>
 #endif
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <sstream>
@@ -314,6 +316,448 @@ namespace utopia {
 
     }  // namespace
 
+    /**
+     * Application of the additive combination with one exchange for all levels.
+     *
+     * The functions of all levels come from the same modes: a function of a group is the combination T of the modes on
+     * the skeleton of the group, and the weights of the blocks of a process add up to one. Hence the restriction to
+     * any level follows from the sums of (mode times residual) over the blocks, which are added up over the blocks of
+     * a process, the processes of a group, the groups of the next level, and so on. Each process writes its sums once.
+     * The corrections of the group levels return as coefficients of the modes, and are added in the one prolongation of
+     * the block level.
+     *
+     * There is one stage for each level with groups. One process of each group, its root, adds up the sums of the group
+     * and passes them to the groups that are coupled with it, computes the coefficients of the group for this level and
+     * passes them to the processes of the group. The roots of different levels are different processes, so that the
+     * levels are computed at the same time, and they do this before their part of the first level, for which every
+     * process computes its own coefficients. Within a node the values go through shared memory, where the counter next
+     * to them tells that they have arrived. Between the nodes only the roots communicate, and they compute their part
+     * of the first level during this exchange. Between writing its sums and reading values of the others, a process does
+     * the work of the diagonal and of the block level.
+     */
+    class NestedExchange {
+    public:
+        /// The functions of the group of this process in one level
+        struct Group {
+            std::vector<PetscInt> labels;        // the bodies of the group
+            std::vector<int> k;                  // number of functions for each body
+            std::vector<std::vector<double>> T;  // the functions as combinations of the modes (n_modes x k)
+            bool is_leader{false};
+        };
+
+        struct Stage {
+            std::string name;
+            bool shared{true};  // all coupled groups lie within one node
+            bool is_root{false};
+            bool has_level{true};  // false: only adds up
+
+            // The sums of this group, at the root
+            std::vector<double> sums;
+
+            // Slots in shared memory for the sums of each coupled group, after the counter of the application
+            MPI_Win win{MPI_WIN_NULL};
+            double *slots{nullptr};
+            int stride{0};  // size of one of the two buffers, which alternate between applications
+            int own_slot{0};
+            std::vector<int> slot;   // of each group
+            std::vector<int> begin;  // of the sums of each group in the columns of K
+            std::vector<int> ids;    // position of each sum in those of the group of the next stage
+
+            // Between nodes
+            MPI_Comm roots{MPI_COMM_NULL};
+            MPI_Request request{MPI_REQUEST_NULL};
+            std::vector<int> counts, displs;
+            std::vector<double> gathered;
+
+            // From the sums of all coupled groups to the coefficients of this group, at the root: column-major
+            int n_rows{0};
+            std::vector<double> K;
+            std::vector<double> result;
+
+            // One slot for the coefficients, if the group has several processes
+            MPI_Win result_win{MPI_WIN_NULL};
+            double *result_slots{nullptr};
+            int result_stride{0};
+            std::vector<int> result_ids;  // the coefficients of this process in those of the group
+        };
+
+        ~NestedExchange() { clear(); }
+
+        void clear() {
+            for (auto &s : stages) {
+                for (auto *win : {&s.win, &s.result_win}) {
+                    if (*win == MPI_WIN_NULL) continue;
+                    MPI_Win_unlock_all(*win);
+                    MPI_Win_free(win);
+                }
+                if (s.roots != MPI_COMM_NULL) MPI_Comm_free(&s.roots);
+            }
+            stages.clear();
+        }
+
+        static bool within_node(MPI_Comm comm) {
+            int size = 1, node_size = 1, rank = 0;
+            MPI_Comm_size(comm, &size);
+            MPI_Comm_rank(comm, &rank);
+            MPI_Comm node = MPI_COMM_NULL;
+            MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &node);
+            MPI_Comm_size(node, &node_size);
+            MPI_Comm_free(&node);
+            int ret = node_size == size;
+            MPI_Allreduce(MPI_IN_PLACE, &ret, 1, MPI_INT, MPI_MIN, comm);
+            return ret;
+        }
+
+        /**
+         * @param coupling       the processes of all groups that are coupled with the group of this process
+         * @param group_comm     the processes of this group
+         * @param parent_labels  the bodies of all coupled groups together, nullptr for the last stage
+         * @param has_level      false if this stage only adds up
+         * @param n, factor      the coarse matrix
+         * @param own_offset     of the functions of this group in the coarse problem
+         */
+        void add_stage(const std::string &name,
+                       MPI_Comm coupling,
+                       MPI_Comm group_comm,
+                       const Group &group,
+                       const std::vector<PetscInt> *parent_labels,
+                       const bool has_level,
+                       const int n,
+                       const std::vector<double> &factor,
+                       const int own_offset) {
+            Stage s;
+            s.name = name;
+            s.has_level = has_level;
+            s.shared = within_node(coupling);
+
+            // Another process for each stage, if the group is large enough
+            int group_rank = 0, group_size = 1;
+            MPI_Comm_rank(group_comm, &group_rank);
+            MPI_Comm_size(group_comm, &group_size);
+            const int root = stages.empty() ? 0 : std::min(int(stages.size()) - 1, group_size - 1);
+            s.is_root = group_rank == root;
+
+            int rank = 0, size = 1;
+            MPI_Comm_rank(coupling, &rank);
+            MPI_Comm_size(coupling, &size);
+
+            // The groups in the order of their leaders, which is the order of their functions in the coarse problem
+            const int mm = n_modes * n_modes;
+            const int n_own = group.is_leader ? int(group.labels.size()) : 0;
+            std::vector<int> n_labels(size), label_displs(size + 1, 0), is_leader(size);
+            const int leads = group.is_leader;
+            MPI_Allgather(&n_own, 1, MPI_INT, n_labels.data(), 1, MPI_INT, coupling);
+            MPI_Allgather(&leads, 1, MPI_INT, is_leader.data(), 1, MPI_INT, coupling);
+            for (int r = 0; r < size; ++r) label_displs[r + 1] = label_displs[r] + n_labels[r];
+            const int n_all = label_displs[size];
+
+            std::vector<PetscInt> labels(n_all);
+            std::vector<int> k(n_all);
+            MPI_Allgatherv(group.labels.data(), n_own, MPIU_INT, labels.data(), n_labels.data(), label_displs.data(),
+                           MPIU_INT, coupling);
+            MPI_Allgatherv(group.k.data(), n_own, MPI_INT, k.data(), n_labels.data(), label_displs.data(), MPI_INT,
+                           coupling);
+
+            std::vector<double> T(std::size_t(n_all) * mm), own_T(std::size_t(n_own) * mm, 0.);
+            for (int l = 0; l < n_own; ++l) std::copy(group.T[l].begin(), group.T[l].end(), own_T.begin() + l * mm);
+            std::vector<int> T_counts(size), T_displs(size);
+            for (int r = 0; r < size; ++r) {
+                T_counts[r] = n_labels[r] * mm;
+                T_displs[r] = label_displs[r] * mm;
+            }
+            MPI_Allgatherv(own_T.data(), n_own * mm, MPI_DOUBLE, T.data(), T_counts.data(), T_displs.data(), MPI_DOUBLE,
+                           coupling);
+
+            const int cache_line = 64 / sizeof(double);
+            auto slot_size = [&](const int values) { return (values + 1 + cache_line - 1) / cache_line * cache_line; };
+
+            int index = 0;  // of the own group
+            s.begin.push_back(0);
+            for (int r = 0; r < size; ++r) {
+                if (!is_leader[r]) continue;
+                if (r == rank) index = s.slot.size();
+                s.slot.push_back(s.stride);
+                s.stride += slot_size(n_labels[r] * n_modes);
+                s.begin.push_back(s.begin.back() + n_labels[r] * n_modes);
+            }
+
+            MPI_Bcast(&index, 1, MPI_INT, 0, group_comm);
+            s.own_slot = s.slot[index];
+
+            if (parent_labels) {
+                for (int l = 0; l < n_all; ++l) {
+                    const int body = position(*parent_labels, labels[l]);
+                    for (int p = 0; p < n_modes; ++p) s.ids.push_back(body * n_modes + p);
+                }
+            }
+
+            s.n_rows = group.labels.size() * n_modes;
+            s.sums.resize(s.n_rows);
+            s.result.resize(s.n_rows);
+            for (auto label : local_labels) {
+                const int body = position(group.labels, label);
+                for (int p = 0; p < n_modes; ++p) s.result_ids.push_back(body * n_modes + p);
+            }
+
+            if (n > 0 && s.is_root) {
+                const int n_cols = n_all * n_modes;
+                s.K.assign(std::size_t(s.n_rows) * n_cols, 0.);
+
+                std::vector<double> e(n), y(n_cols);
+                int function = own_offset;
+                for (std::size_t l = 0; l < group.labels.size(); ++l) {
+                    for (int m = 0; m < group.k[l]; ++m, ++function) {
+                        std::fill(e.begin(), e.end(), 0.);
+                        e[function] = 1.;
+                        cholesky_solve(n, factor, e.data());
+
+                        int offset = 0;
+                        for (int c = 0; c < n_all; ++c) {
+                            for (int p = 0; p < n_modes; ++p) {
+                                double v = 0.;
+                                for (int q = 0; q < k[c]; ++q) v += T[std::size_t(c) * mm + p + q * n_modes] * e[offset + q];
+                                y[c * n_modes + p] = v;
+                            }
+                            offset += k[c];
+                        }
+
+                        for (int c = 0; c < n_cols; ++c) {
+                            double *col = &s.K[std::size_t(c) * s.n_rows + l * n_modes];
+                            for (int p = 0; p < n_modes; ++p) col[p] += group.T[l][p + m * n_modes] * y[c];
+                        }
+                    }
+                }
+            }
+
+            if (s.shared) {
+                allocate(coupling, 2 * s.stride, s.win, s.slots);
+            } else {
+                MPI_Comm_split(coupling, s.is_root ? 0 : MPI_UNDEFINED, index, &s.roots);
+                for (std::size_t g = 0; g + 1 < s.begin.size(); ++g) {
+                    s.counts.push_back(s.begin[g + 1] - s.begin[g]);
+                    s.displs.push_back(s.begin[g]);
+                }
+                s.gathered.resize(s.begin.back());
+            }
+
+            if (has_level && group_size > 1) {
+                s.result_stride = slot_size(s.n_rows);
+                allocate(group_comm, 2 * s.result_stride, s.result_win, s.result_slots);
+            }
+
+            stages.push_back(std::move(s));
+        }
+
+        /// Sums over the blocks of this process, then over the whole process
+        void restrict_residual(const PetscScalar *r) {
+            n_modes == 6 ? restrict_impl<6>(r) : restrict_impl<0>(r);
+        }
+
+        /// Adds all corrections
+        void prolong(PetscScalar *s) { n_modes == 6 ? prolong_impl<6>(s) : prolong_impl<0>(s); }
+
+        /// Starts an application: the sums of this process, for the first stage
+        void start() {
+            ++counter;
+            std::fill(coefficients.begin(), coefficients.end(), 0.);
+            if (stages.empty()) return;
+            stages[0].sums = sums;
+            pass_on(stages[0]);
+        }
+
+        /// The work for a group: adds up, starts the exchange between nodes, computes the coefficients within the node
+        void roles() {
+            for (std::size_t j = 1; j < stages.size(); ++j) {
+                auto &s = stages[j];
+                if (!s.is_root) continue;
+
+                const auto &parts = stages[j - 1];
+                std::fill(s.sums.begin(), s.sums.end(), 0.);
+                for (std::size_t g = 0; g < parts.slot.size(); ++g) {
+                    const double *values = arrived(parts, g);
+                    const int begin = parts.begin[g], n = parts.begin[g + 1] - begin;
+                    for (int c = 0; c < n; ++c) s.sums[parts.ids[begin + c]] += values[c];
+                }
+                pass_on(s);
+            }
+
+            for (std::size_t j = 1; j < stages.size(); ++j) {
+                if (stages[j].is_root && stages[j].shared) solve(stages[j]);
+            }
+        }
+
+        /// The part of this process in the first stage, then the end of the exchange between nodes
+        void own() {
+            if (!stages.empty() && stages[0].shared) solve(stages[0]);
+            if (!stages.empty() && stages.back().is_root && !stages.back().shared) solve(stages.back());
+        }
+
+        /// Adds up the coefficients of all levels
+        void finish() {
+            for (auto &s : stages) {
+                if (!s.has_level) continue;
+                const double *result = s.result.data();
+                if (s.result_win != MPI_WIN_NULL) {
+                    const double *slot = s.result_slots + (counter & 1) * s.result_stride;
+                    wait_for(slot);
+                    result = slot + 1;
+                }
+                for (std::size_t p = 0; p < coefficients.size(); ++p) coefficients[p] += result[s.result_ids[p]];
+            }
+        }
+
+        int n_modes{0};
+        std::vector<PetscInt> local_labels;  // the bodies of this process
+
+        // The modes on the skeleton, the body (-1: no coarse functions) and the blocks of each row
+        std::vector<double> z;
+        std::vector<int> row_body, row_begin, row_block;
+
+        std::vector<int> block_body;
+        std::vector<double> block_sums;          // n_modes for each block
+        std::vector<double> block_coefficients;  // the same
+
+        std::vector<double> sums;          // n_modes for each body of this process
+        std::vector<double> coefficients;  // the same
+        std::vector<Stage> stages;
+
+    private:
+        static int position(const std::vector<PetscInt> &sorted, const PetscInt label) {
+            return int(std::lower_bound(sorted.begin(), sorted.end(), label) - sorted.begin());
+        }
+
+        static void allocate(MPI_Comm comm, const int size, MPI_Win &win, double *&slots) {
+            const int cache_line = 64 / sizeof(double);
+            int rank = 0;
+            MPI_Comm_rank(comm, &rank);
+            double *base = nullptr;
+            MPI_Win_allocate_shared(rank == 0 ? MPI_Aint(size + cache_line) * sizeof(double) : 0, sizeof(double),
+                                    MPI_INFO_NULL, comm, &base, &win);
+            MPI_Aint bytes = 0;
+            int unit = 0;
+            MPI_Win_shared_query(win, 0, &bytes, &unit, &slots);
+
+            // The same memory for all processes, hence the same shift to the begin of a cache line
+            int shift = int((64 - reinterpret_cast<std::uintptr_t>(slots) % 64) % 64 / sizeof(double));
+            MPI_Bcast(&shift, 1, MPI_INT, 0, comm);
+            if (rank == 0) std::memset(slots, 0, std::size_t(size + cache_line) * sizeof(double));
+            slots += shift;
+            MPI_Win_lock_all(MPI_MODE_NOCHECK, win);
+            MPI_Win_sync(win);
+            MPI_Barrier(comm);
+            MPI_Win_sync(win);
+        }
+
+        // A buffer is written again two applications later. By then its readers have finished with it, because the
+        // values of the application in between depend on those that the readers wrote afterwards.
+        void write(double *slot, const std::vector<double> &values) const {
+            std::copy(values.begin(), values.end(), slot + 1);
+            __atomic_store_n(reinterpret_cast<std::int64_t *>(slot), counter, __ATOMIC_RELEASE);
+        }
+
+        void wait_for(const double *slot) const {
+            auto *arrived = reinterpret_cast<const std::int64_t *>(slot);
+            for (int i = 0; __atomic_load_n(arrived, __ATOMIC_ACQUIRE) != counter; ++i) {
+                if (i > 10000) sched_yield();  // more processes than cores
+            }
+        }
+
+        /// The sums of a coupled group, as soon as they are there
+        const double *arrived(const Stage &s, const std::size_t group) const {
+            const double *slot = s.slots + (counter & 1) * s.stride + s.slot[group];
+            wait_for(slot);
+            return slot + 1;
+        }
+
+        void pass_on(Stage &s) {
+            if (s.shared) {
+                write(s.slots + (counter & 1) * s.stride + s.own_slot, s.sums);
+            } else {
+                MPI_Iallgatherv(s.sums.data(), int(s.sums.size()), MPI_DOUBLE, s.gathered.data(), s.counts.data(),
+                                s.displs.data(), MPI_DOUBLE, s.roots, &s.request);
+            }
+        }
+
+        void solve(Stage &s) {
+            if (!s.has_level) return;
+            if (!s.shared) MPI_Wait(&s.request, MPI_STATUS_IGNORE);
+
+            std::fill(s.result.begin(), s.result.end(), 0.);
+            if (!s.K.empty()) {
+                for (std::size_t g = 0; g < s.slot.size(); ++g) {
+                    const double *values = s.shared ? arrived(s, g) : &s.gathered[s.begin[g]];
+                    for (int c = s.begin[g]; c < s.begin[g + 1]; ++c) {
+                        const double v = values[c - s.begin[g]];
+                        const double *__restrict col = &s.K[std::size_t(c) * s.n_rows];
+                        double *__restrict result = s.result.data();
+                        for (int p = 0; p < s.n_rows; ++p) result[p] += col[p] * v;
+                    }
+                }
+            }
+            if (s.result_win != MPI_WIN_NULL) write(s.result_slots + (counter & 1) * s.result_stride, s.result);
+        }
+
+        template <int N>
+        void restrict_impl(const PetscScalar *r) {
+            const int m = N > 0 ? N : n_modes;
+            std::fill(block_sums.begin(), block_sums.end(), 0.);
+            std::fill(sums.begin(), sums.end(), 0.);
+
+            const int n_rows = row_body.size();
+            for (int i = 0; i < n_rows; ++i) {
+                if (row_body[i] < 0) continue;
+                const double *zi = &z[std::size_t(i) * m];
+                const int begin = row_begin[i], end = row_begin[i + 1];
+
+                if (begin == end) {  // not connected to a block of this process
+                    double *__restrict sum = &sums[row_body[i] * m];
+                    for (int p = 0; p < m; ++p) sum[p] += zi[p] * r[i];
+                    continue;
+                }
+
+                const double v = r[i] / (end - begin);
+                for (int b = begin; b < end; ++b) {
+                    double *__restrict sum = &block_sums[row_block[b] * m];
+                    for (int p = 0; p < m; ++p) sum[p] += zi[p] * v;
+                }
+            }
+
+            for (std::size_t b = 0; b < block_body.size(); ++b) {
+                for (int p = 0; p < m; ++p) sums[block_body[b] * m + p] += block_sums[b * m + p];
+            }
+        }
+
+        template <int N>
+        void prolong_impl(PetscScalar *s) {
+            const int m = N > 0 ? N : n_modes;
+            for (std::size_t b = 0; b < block_body.size(); ++b) {
+                for (int p = 0; p < m; ++p) block_coefficients[b * m + p] += coefficients[block_body[b] * m + p];
+            }
+
+            const int n_rows = row_body.size();
+            for (int i = 0; i < n_rows; ++i) {
+                if (row_body[i] < 0) continue;
+                const double *zi = &z[std::size_t(i) * m];
+                const int begin = row_begin[i], end = row_begin[i + 1];
+
+                double v = 0.;
+                if (begin == end) {
+                    const double *c = &coefficients[row_body[i] * m];
+                    for (int p = 0; p < m; ++p) v += zi[p] * c[p];
+                } else {
+                    for (int b = begin; b < end; ++b) {
+                        const double *c = &block_coefficients[row_block[b] * m];
+                        for (int p = 0; p < m; ++p) v += zi[p] * c[p];
+                    }
+                    v /= end - begin;
+                }
+                s[i] += v;
+            }
+        }
+
+        std::int64_t counter{0};
+    };
+
     class SkeletonCoarseSpace::Impl {
     public:
         /// One coarse problem per group of processes. The local rows of Z refer to the unknowns of the coarse problem.
@@ -446,6 +890,7 @@ namespace utopia {
 
         void clear() {
             is_set_up = false;
+            nested = nullptr;
             for (auto &l : levels) l.free_comm();
             levels.clear();
             S_Z = nullptr;
@@ -476,6 +921,9 @@ namespace utopia {
 
         std::shared_ptr<PetscVector> inv_diag;
         std::vector<Level> levels;
+
+        std::unique_ptr<NestedExchange> nested;  // exchange: nested, the levels have only their sizes then
+        std::vector<std::vector<double>> block_T;
     };
 
     SkeletonCoarseSpace::SkeletonCoarseSpace() : impl_(utopia::make_unique<Impl>()) {}
@@ -492,8 +940,9 @@ namespace utopia {
         in.get("reuse", impl_->reuse);
         impl_->is_set_up = false;  // the settings may have changed
 
-        if (impl_->exchange != "auto" && impl_->exchange != "allgather" && impl_->exchange != "allreduce") {
-            Utopia::Abort("SkeletonCoarseSpace: exchange must be auto, allgather or allreduce");
+        if (impl_->exchange != "auto" && impl_->exchange != "allgather" && impl_->exchange != "allreduce" &&
+            impl_->exchange != "nested") {
+            Utopia::Abort("SkeletonCoarseSpace: exchange must be auto, nested, allgather or allreduce");
         }
 
         if (impl_->combination != "additive" && impl_->combination != "multiplicative") {
@@ -514,6 +963,8 @@ namespace utopia {
     }
 
     int SkeletonCoarseSpace::num_setups() const { return impl_->num_setups; }
+
+    std::shared_ptr<const PetscVector> SkeletonCoarseSpace::inverse_diagonal() const { return impl_->inv_diag; }
 
     bool SkeletonCoarseSpace::init(const PetscMatrix &matrix,
                                    const SchurComplement<PetscMatrix> &schur,
@@ -908,6 +1359,59 @@ namespace utopia {
             return cholesky(n, level.factor);
         };
 
+        // One exchange for all levels: the groups have to lie within a node
+        bool nested = !multiplicative && impl_->exchange == "nested";
+        if (nested) {
+            int possible = 1;
+            for (int j = 0; j < n_group_levels; ++j) possible = NestedExchange::within_node(group_comms[j]) && possible;
+            nested = PetscCommunicator(comm).min(possible);
+            if (!nested) {
+                PetscCommunicator(comm).root_print(
+                    "SkeletonCoarseSpace: groups larger than a node, exchange auto instead of nested\n");
+            }
+        }
+
+        if (nested) {
+            impl_->nested = utopia::make_unique<NestedExchange>();
+            auto &ne = *impl_->nested;
+            ne.n_modes = n_modes;
+            ne.local_labels = local_labels;
+            auto body = [&](const PetscInt label) {
+                return int(std::lower_bound(local_labels.begin(), local_labels.end(), label) - local_labels.begin());
+            };
+
+            ne.z.resize(std::size_t(n_skeleton) * n_modes);
+            ne.row_begin.assign(1, 0);
+            ne.block_body.assign(n_blocks, 0);
+            for (int i = 0; i < n_skeleton; ++i) {
+                for (int p = 0; p < n_modes; ++p) ne.z[std::size_t(i) * n_modes + p] = z[p][i];
+                ne.row_body.push_back(row_label[i] < 0 ? -1 : body(row_label[i]));
+                for (int b : row_blocks[i]) ne.row_block.push_back(b);
+                ne.row_begin.push_back(ne.row_block.size());
+            }
+            for (auto &b : block_ids) ne.block_body[b.second] = body(b.first.second);
+
+            ne.block_sums.resize(n_blocks * n_modes);
+            ne.block_coefficients.resize(n_blocks * n_modes);
+            ne.sums.resize(local_labels.size() * n_modes);
+            ne.coefficients.resize(local_labels.size() * n_modes);
+
+            // Larger groups in the first level: a stage that only adds up the processes of each group
+            if (n_group_levels > 0) {
+                int largest = 1;
+                MPI_Comm_size(group_comms[0], &largest);
+                MPI_Allreduce(MPI_IN_PLACE, &largest, 1, MPI_INT, MPI_MAX, comm);
+                if (largest > 1) {
+                    NestedExchange::Group self;
+                    self.labels = local_labels;
+                    self.k.assign(local_labels.size(), 0);
+                    self.T.resize(local_labels.size());
+                    self.is_leader = true;
+                    ne.add_stage("processes", group_comms[0], MPI_COMM_SELF, self, &group_labels[0], false, 0, {}, 0);
+                }
+            }
+        }
+
         // Block level: the block functions of this process, coupled within the process
         if (n_block_functions > 0 || impl_->block_modes) {
             Impl::Level level;
@@ -1000,7 +1504,18 @@ namespace utopia {
             MPI_Allreduce(dense.data(), level.factor.data(), n * n, MPI_DOUBLE, MPI_SUM, cc);
             ok = factorize(level) && ok;
 
-            if (!multiplicative && impl_->exchange != "allreduce") Impl::setup_exchange(level, impl_->exchange == "auto");
+            if (nested) {
+                NestedExchange::Group group;
+                group.labels = group_labels[j];
+                group.k = group_label_k[j];
+                group.T = group_T[j];
+                group.is_leader = is_leader[j];
+                impl_->nested->add_stage(level.name, cc, group_comms[j], group,
+                                         j + 1 < n_group_levels ? &group_labels[j + 1] : nullptr, true, n, level.factor,
+                                         level.own_offset);
+            } else if (!multiplicative && impl_->exchange != "allreduce") {
+                Impl::setup_exchange(level, impl_->exchange != "allgather");
+            }
 
             level.buffer.resize(n);
             impl_->levels.push_back(std::move(level));
@@ -1008,6 +1523,16 @@ namespace utopia {
         }
 
         if (multiplicative) impl_->S_Z = S_Z;
+
+        if (nested) {
+            impl_->block_T = block_T;
+            for (auto &l : impl_->levels) {  // only the factor of the block level is needed
+                std::vector<int>().swap(l.rowptr);
+                std::vector<int>().swap(l.colidx);
+                std::vector<double>().swap(l.values);
+                if (l.comm != MPI_COMM_SELF) std::vector<double>().swap(l.factor);
+            }
+        }
 
         ok = PetscCommunicator(comm).min(int(ok));
 
@@ -1028,7 +1553,8 @@ namespace utopia {
                     ss << " " << l.name << ": " << pc.sum(SizeType(l.n)) << " functions, at most "
                        << pc.max(SizeType(l.n)) << " per process;";
                 } else {
-                    const char *how = l.exchange == Impl::Level::Exchange::shared      ? "shared memory"
+                    const char *how = impl_->nested                                  ? "nested"
+                                      : l.exchange == Impl::Level::Exchange::shared      ? "shared memory"
                                       : l.exchange == Impl::Level::Exchange::allgather ? "allgather"
                                                                                        : "allreduce";
                     ss << " " << l.name << ": coarse problems of up to " << pc.max(SizeType(l.n)) << " unknowns ("
@@ -1076,6 +1602,76 @@ namespace utopia {
         auto end = [&]() {
             if (profile) UTOPIA_TRACE_REGION_END("");
         };
+
+        if (impl.nested) {
+            auto &ne = *impl.nested;
+            const int n_modes = ne.n_modes;
+            auto region = [&](const std::string &name) {
+                if (profile) UTOPIA_TRACE_REGION_BEGIN("SkeletonCoarseSpace::" + name);
+            };
+
+            const PetscScalar *r = nullptr;
+            VecGetArrayRead(rhs.raw_type(), &r);
+            region("restrict(nested)");
+            ne.restrict_residual(r);
+            end();
+            VecRestoreArrayRead(rhs.raw_type(), &r);
+
+            region("start(nested)");
+            ne.start();
+            end();
+
+            // While the sums of the other processes arrive
+            region("diagonal(nested)");
+            sol = e_mul(*impl.inv_diag, rhs);
+            end();
+
+            region("solve(blocks)");
+            std::fill(ne.block_coefficients.begin(), ne.block_coefficients.end(), 0.);
+            if (!impl.block_T.empty()) {
+                auto &l = impl.levels[0];
+                std::size_t f = 0;
+                for (std::size_t b = 0; b < impl.block_T.size(); ++b) {
+                    const auto &T = impl.block_T[b];
+                    for (std::size_t c = 0; c < T.size(); c += n_modes, ++f) {
+                        double v = 0.;
+                        for (int p = 0; p < n_modes; ++p) v += T[c + p] * ne.block_sums[b * n_modes + p];
+                        l.buffer[f] = v;
+                    }
+                }
+
+                cholesky_solve(l.n, l.factor, l.buffer.data());
+
+                f = 0;
+                for (std::size_t b = 0; b < impl.block_T.size(); ++b) {
+                    const auto &T = impl.block_T[b];
+                    for (std::size_t c = 0; c < T.size(); c += n_modes, ++f) {
+                        for (int p = 0; p < n_modes; ++p) ne.block_coefficients[b * n_modes + p] += T[c + p] * l.buffer[f];
+                    }
+                }
+            }
+            end();
+
+            region("roles(nested)");
+            ne.roles();
+            end();
+
+            region("own(nested)");
+            ne.own();
+            end();
+
+            region("finish(nested)");
+            ne.finish();
+            end();
+
+            PetscScalar *s = nullptr;
+            VecGetArray(sol.raw_type(), &s);
+            region("prolong(nested)");
+            ne.prolong(s);
+            end();
+            VecRestoreArray(sol.raw_type(), &s);
+            return true;
+        }
 
         // Compact exchange: only the entries and coefficients of the coarse functions of this process
         auto compact_correction = [&](Impl::Level &l, const PetscScalar *r, PetscScalar *s, const double sign) {
