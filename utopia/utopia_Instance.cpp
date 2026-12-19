@@ -202,6 +202,11 @@ namespace utopia {
                 Tracer::instance().full_trace(true);
             }
 
+            // One summary file for each rank, instead of only for the root
+            if (str == "--trace_all_ranks") {
+                Tracer::instance().only_root_export(false);
+            }
+
             if (str == "--trace_root_log_regions") {
                 bool must_log = true;
 #ifdef UTOPIA_ENABLE_MPI
