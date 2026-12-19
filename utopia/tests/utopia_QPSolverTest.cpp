@@ -471,6 +471,7 @@ namespace utopia {
             UTOPIA_RUN_TEST(MPRGP_diagonal_scaling);
             UTOPIA_RUN_TEST(MPRGP_boundary_values);
             UTOPIA_RUN_TEST(MPRGP_inaccurate_eigenvalue);
+            UTOPIA_RUN_TEST(MPRGP_kernels);
             UTOPIA_RUN_TEST(MPRGP_multigrid);
             UTOPIA_RUN_TEST(BDD_multigrid_options);
             UTOPIA_RUN_TEST(BDD_local_solver_options);
@@ -638,6 +639,91 @@ namespace utopia {
                 utopia_test_assert(solver.solution_status().iterates < 10000);
                 check_optimality(A, b, upper_bound, x, 1e-10);
             }
+        }
+
+        /// The fused passes compute the same as the single operations
+        void MPRGP_kernels() {
+            using Kernels = utopia::MPRGPKernels<Vector>;
+            static_assert(Kernels::enabled, "The PETSc backend has the fused passes");
+
+            auto &&comm = Comm::get_default();
+
+            // With more than one process the last one has no entries
+            const bool is_empty = comm.size() > 1 && comm.rank() == comm.size() - 1;
+            auto vl = layout(comm, is_empty ? 0 : 57, Traits::determine());
+
+            auto fill = [&](Vector &v, const int seed) {
+                v.zeros(vl);
+                auto v_view = view_device(v);
+                parallel_for(
+                    range_device(v),
+                    UTOPIA_LAMBDA(const SizeType i) { v_view.set(i, ((i * 7919 + seed * 104729) % 101 - 50.) / 10.); });
+            };
+
+            Vector x, g, p, Ap, lb(vl, -3.), ub(vl, 2.), ref_fi(vl, 0.), ref_beta(vl, 0.), fi(vl, 0.), beta(vl, 0.);
+            Vector h1(vl, 0.), h2(vl, 0.), d, diff;
+            fill(x, 1);
+            fill(g, 2);
+            fill(p, 3);
+            fill(Ap, 4);
+
+            MPRGP<Matrix, Vector> solver;
+            solver.project(lb, ub, x);
+
+            auto same = [&](const Vector &a, const Vector &b) {
+                diff = a - b;
+                return norm2(diff) <= 1e-13 * (1 + norm2(b));
+            };
+
+            // For all the entries, and where nothing limits the step
+            for (const Scalar scale : {1., 0.}) {
+                Vector q = scale * p;
+                Scalar q_Ap, g_q, alpha;
+                Kernels::curvature(x, g, q, Ap, lb, ub, q_Ap, g_q, alpha);
+                utopia_test_assert(approxeq(q_Ap, Scalar(dot(q, Ap)), 1e-10));
+                utopia_test_assert(approxeq(g_q, Scalar(dot(g, q)), 1e-10));
+                utopia_test_assert(alpha == solver.get_alpha_f(x, q, lb, ub, h1, h2));
+            }
+
+            // Some entries are at the bounds before the step, and some are not
+            Scalar sums[3], ref[2];
+            const Scalar alpha = 1e-2;
+            Vector ref_x = x, ref_g = g;
+
+            for (bool with_step : {false, true}) {
+                if (with_step) {
+                    ref_x -= alpha * p;
+                    ref_g -= alpha * Ap;
+                    Kernels::step(alpha, p, Ap, lb, ub, x, g, fi, beta, sums[0], sums[1]);
+                } else {
+                    Kernels::split(lb, ub, x, g, fi, beta, sums[0], sums[1]);
+                }
+
+                solver.get_fi(ref_x, ref_g, lb, ub, ref_fi);
+                solver.get_beta(ref_x, ref_g, lb, ub, ref_beta);
+                utopia_test_assert(same(x, ref_x));
+                utopia_test_assert(same(g, ref_g));
+                utopia_test_assert(same(fi, ref_fi));
+                utopia_test_assert(same(beta, ref_beta));
+                utopia_test_assert(norm2(ref_fi) > 0);
+
+                d = g;
+                sums[2] = Kernels::mask_and_dot(true, x, lb, ub, Ap, d);
+                utopia_test_assert(same(d, ref_fi));
+
+                Kernels::sum(x, 3, sums);
+                ref[0] = norm2(ref_fi);
+                ref[1] = norm2(ref_beta);
+                utopia_test_assert(approxeq(sums[0], ref[0] * ref[0], 1e-9));
+                utopia_test_assert(approxeq(sums[1], ref[1] * ref[1], 1e-9));
+                utopia_test_assert(approxeq(sums[2], Scalar(dot(ref_fi, Ap)), 1e-9));
+
+                if (!with_step) utopia_test_assert(ref[1] > 0);
+            }
+
+            Vector ref_p = fi - Scalar(0.3) * p;
+            Kernels::direction(fi, 0.3, p);
+            utopia_test_assert(same(p, ref_p));
         }
 
         void MPRGP_multigrid() {

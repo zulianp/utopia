@@ -5,11 +5,13 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include "utopia_Algorithms.hpp"
 #include "utopia_Allocations.hpp"
 #include "utopia_BoxConstraints.hpp"
 #include "utopia_DeviceView.hpp"
 #include "utopia_For.hpp"
+#include "utopia_MPRGPKernels.hpp"
 #include "utopia_QPSolver.hpp"
 #include "utopia_TrivialPreconditioners.hpp"
 #include "utopia_make_unique.hpp"
@@ -41,6 +43,10 @@ namespace utopia {
         using Layout = typename Traits<Vector>::Layout;
         using Solver = utopia::LinearSolver<Matrix, Vector>;
         using Super = utopia::OperatorBasedQPSolver<Matrix, Vector>;
+
+        // Fused loops and reductions, if the backend has them
+        using Kernels = utopia::MPRGPKernels<Vector>;
+        using Fused = std::integral_constant<bool, Kernels::enabled>;
 
     public:
         using Super::solve;
@@ -193,10 +199,13 @@ namespace utopia {
                 // If true the next direction is conjugated with the current one, otherwise we restart
                 bool conjugate = false;
 
+                // If true x and g still have to be updated with the step alpha_cg along p
+                bool pending_step = false;
+
                 if (beta_beta <= (gamma * gamma * fi_fi)) {
                     A.apply(p, Ap);
 
-                    dots(p, Ap, pAp, g, p, gp_dot);
+                    curvature(Fused(), x, *lb, *ub, pAp, gp_dot, alpha_f);
 
                     // detecting negative curvature
                     if (pAp <= 0.0) {
@@ -204,7 +213,6 @@ namespace utopia {
                     }
 
                     alpha_cg = gp_dot / pAp;
-                    alpha_f = get_alpha_f(x, p, *lb, *ub, help_f1, help_f2);
                     conjugate = alpha_cg <= alpha_f;
 
                     if (hardik_variant_) {
@@ -229,15 +237,15 @@ namespace utopia {
                         }
 
                     } else if (conjugate) {
-                        x -= alpha_cg * p;
-
                         if (rprecond) {
+                            x -= alpha_cg * p;
+
                             // Preconditioning 2b)
                             preconditioner->apply(rhs, x);
                             A.apply(x, g);
                             g -= rhs;
                         } else {
-                            g -= alpha_cg * Ap;
+                            pending_step = true;
                         }
                     } else {
                         // Expansion step: go to the boundary of the face, then projected gradient with fixed step
@@ -290,16 +298,12 @@ namespace utopia {
                     }
                 }
 
-                this->get_fi(x, g, *lb, *ub, fi);
-                this->get_beta(x, g, *lb, *ub, beta);
-                precondition_in_face(x, *lb, *ub);
+                update_gradients(
+                    Fused(), pending_step, alpha_cg, conjugate, *lb, *ub, x, beta_beta, fi_fi, d_Ap);
 
-                // All the scalar products are computed with one global reduction
                 if (conjugate) {
-                    dots(beta, beta, beta_beta, fi, fi, fi_fi, d, Ap, d_Ap);
-                    p = d - (d_Ap / pAp) * p;
+                    update_direction(Fused(), d_Ap / pAp);
                 } else {
-                    dots(beta, beta, beta_beta, fi, fi, fi_fi);
                     p = d;
                 }
 
@@ -474,6 +478,101 @@ namespace utopia {
         }
 
     private:
+        /// Scalar products for the step along p, and the longest step that is feasible
+        void curvature(std::false_type,
+                       const Vector &x,
+                       const Vector &lb,
+                       const Vector &ub,
+                       Scalar &pAp,
+                       Scalar &g_p,
+                       Scalar &alpha_f) {
+            dots(p, Ap, pAp, g, p, g_p);
+            alpha_f = get_alpha_f(x, p, lb, ub, help_f1, help_f2);
+        }
+
+        void curvature(std::true_type,
+                       const Vector &x,
+                       const Vector &lb,
+                       const Vector &ub,
+                       Scalar &pAp,
+                       Scalar &g_p,
+                       Scalar &alpha_f) {
+            Kernels::curvature(x, g, p, Ap, lb, ub, pAp, g_p, alpha_f);
+        }
+
+        /**
+         * The step along p (if pending_step == true), the free and the chopped gradient, the preconditioned free gradient
+         * d, and their scalar products with one global reduction. d_Ap is computed only if conjugate == true.
+         */
+        void update_gradients(std::false_type,
+                              const bool pending_step,
+                              const Scalar alpha,
+                              const bool conjugate,
+                              const Vector &lb,
+                              const Vector &ub,
+                              Vector &x,
+                              Scalar &beta_beta,
+                              Scalar &fi_fi,
+                              Scalar &d_Ap) {
+            if (pending_step) {
+                x -= alpha * p;
+                g -= alpha * Ap;
+            }
+
+            get_fi(x, g, lb, ub, fi);
+            get_beta(x, g, lb, ub, beta);
+            precondition_in_face(x, lb, ub);
+
+            if (conjugate) {
+                const Vector &d = face_preconditioner_ ? z : fi;
+                dots(beta, beta, beta_beta, fi, fi, fi_fi, d, Ap, d_Ap);
+            } else {
+                dots(beta, beta, beta_beta, fi, fi, fi_fi);
+            }
+        }
+
+        void update_gradients(std::true_type,
+                              const bool pending_step,
+                              const Scalar alpha,
+                              const bool conjugate,
+                              const Vector &lb,
+                              const Vector &ub,
+                              Vector &x,
+                              Scalar &beta_beta,
+                              Scalar &fi_fi,
+                              Scalar &d_Ap) {
+            if (pending_step) {
+                Kernels::step(alpha, p, Ap, lb, ub, x, g, fi, beta, fi_fi, beta_beta);
+            } else {
+                Kernels::split(lb, ub, x, g, fi, beta, fi_fi, beta_beta);
+            }
+
+            Scalar values[3] = {beta_beta, fi_fi, 0};
+
+            if (face_preconditioner_) {
+                UTOPIA_TRACE_SCOPE("MPRGP::precondition_in_face");
+                face_preconditioner_->apply(fi, z);
+                values[2] = Kernels::mask_and_dot(true, x, lb, ub, Ap, z);
+            } else if (conjugate) {
+                values[2] = Kernels::mask_and_dot(false, x, lb, ub, Ap, fi);
+            }
+
+            Kernels::sum(x, conjugate ? 3 : 2, values);
+            beta_beta = values[0];
+            fi_fi = values[1];
+            if (conjugate) d_Ap = values[2];
+        }
+
+        /// p = d - c p
+        void update_direction(std::false_type, const Scalar c) {
+            const Vector &d = face_preconditioner_ ? z : fi;
+            p = d - c * p;
+        }
+
+        void update_direction(std::true_type, const Scalar c) {
+            Kernels::direction(face_preconditioner_ ? z : fi, c, p);
+        }
+
         /**
          * x_new = P(x - alpha * fi), and g is updated accordingly.
          *
