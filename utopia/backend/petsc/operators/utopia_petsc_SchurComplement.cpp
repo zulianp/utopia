@@ -6,6 +6,7 @@
 #include "utopia_DeviceView.hpp"
 
 #include "utopia_Instance.hpp"
+#include "utopia_Tracer.hpp"
 #include "utopia_petsc_BlockInverseSolver.hpp"
 #include "utopia_petsc_CholmodSolver.hpp"
 #include "utopia_petsc_Factorization.hpp"
@@ -44,6 +45,135 @@ namespace utopia {
         PetscInt max_block_size{2000};
 
         bool verbose{false};
+        bool profile{false};
+
+        /// The product with a block of the matrix, with the steps of MatMult for MATMPIAIJ timed one by one
+        class ProfiledProduct {
+        public:
+            std::string waiting, exchange, local;
+            Mat diag{nullptr}, off_diag{nullptr};  // not owned
+            VecScatter scatter{nullptr};
+            Vec ghosts{nullptr}, x_local{nullptr}, y_local{nullptr};
+
+            void init(const std::string &name, Mat A) {
+                destroy();
+                waiting = "SchurComplement::apply::" + name + "(waiting)";
+                exchange = "SchurComplement::apply::" + name + "(exchange)";
+                local = "SchurComplement::apply::" + name + "(local product)";
+
+                diag = A;
+                PetscInt n_rows = 0, n_cols = 0;
+                MatGetLocalSize(A, &n_rows, &n_cols);
+                VecCreateSeq(PETSC_COMM_SELF, n_cols, &x_local);
+                VecCreateSeq(PETSC_COMM_SELF, n_rows, &y_local);
+
+                PetscBool is_mpiaij = PETSC_FALSE;
+                PetscObjectBaseTypeCompare(reinterpret_cast<PetscObject>(A), MATMPIAIJ, &is_mpiaij);
+                if (!is_mpiaij) return;
+
+                const PetscInt *columns = nullptr;
+                PetscInt n_ghosts = 0;
+                MatMPIAIJGetSeqAIJ(A, &diag, &off_diag, &columns);
+                MatGetSize(off_diag, nullptr, &n_ghosts);
+
+                Vec x = nullptr;
+                IS is_ghosts = nullptr;
+                MatCreateVecs(A, &x, nullptr);
+                VecCreateSeq(PETSC_COMM_SELF, n_ghosts, &ghosts);
+                ISCreateGeneral(PETSC_COMM_SELF, n_ghosts, columns, PETSC_COPY_VALUES, &is_ghosts);
+                VecScatterCreate(x, is_ghosts, ghosts, nullptr, &scatter);
+                ISDestroy(&is_ghosts);
+                VecDestroy(&x);
+            }
+
+            void apply(MPI_Comm comm, const PetscVector &x, PetscVector &y) {
+                UTOPIA_TRACE_REGION_BEGIN(waiting);
+                MPI_Barrier(comm);
+                UTOPIA_TRACE_REGION_END(waiting);
+
+                Vec x_raw = x.raw_type(), y_raw = y.raw_type();
+
+                if (scatter) {
+                    UTOPIA_TRACE_REGION_BEGIN(exchange);
+                    VecScatterBegin(scatter, x_raw, ghosts, INSERT_VALUES, SCATTER_FORWARD);
+                    UTOPIA_TRACE_REGION_END(exchange);
+                }
+
+                UTOPIA_TRACE_REGION_BEGIN(local);
+                VecGetLocalVectorRead(x_raw, x_local);
+                VecGetLocalVector(y_raw, y_local);
+                MatMult(diag, x_local, y_local);
+                VecRestoreLocalVectorRead(x_raw, x_local);
+                UTOPIA_TRACE_REGION_END(local);
+
+                if (scatter) {
+                    UTOPIA_TRACE_REGION_BEGIN(exchange);
+                    VecScatterEnd(scatter, x_raw, ghosts, INSERT_VALUES, SCATTER_FORWARD);
+                    UTOPIA_TRACE_REGION_END(exchange);
+                }
+
+                UTOPIA_TRACE_REGION_BEGIN(local);
+                if (off_diag) MatMultAdd(off_diag, ghosts, y_local, y_local);
+                VecRestoreLocalVector(y_raw, y_local);
+                UTOPIA_TRACE_REGION_END(local);
+            }
+
+            /// Entries of the local rows, and ghost values received
+            void count(Scalar &nnz, Scalar &n_ghosts) const {
+                nnz = 0;
+                n_ghosts = 0;
+                for (Mat m : {diag, off_diag}) {
+                    if (!m) continue;
+                    MatInfo info;
+                    MatGetInfo(m, MAT_LOCAL, &info);
+                    nnz += info.nz_used;
+                }
+
+                if (off_diag) {
+                    PetscInt n = 0;
+                    MatGetSize(off_diag, nullptr, &n);
+                    n_ghosts = n;
+                }
+            }
+
+            void destroy() {
+                if (scatter) VecScatterDestroy(&scatter);
+                if (ghosts) VecDestroy(&ghosts);
+                if (x_local) VecDestroy(&x_local);
+                if (y_local) VecDestroy(&y_local);
+                diag = off_diag = nullptr;
+            }
+
+            ProfiledProduct() = default;
+            ProfiledProduct(const ProfiledProduct &) = delete;
+            ProfiledProduct &operator=(const ProfiledProduct &) = delete;
+            ~ProfiledProduct() { destroy(); }
+        };
+
+        ProfiledProduct product_IG, product_GG, product_GI;
+
+        void init_profile() {
+            product_IG.init("A_IG", A_IG.raw_type());
+            product_GG.init("A_GG", A_GG.raw_type());
+            product_GI.init("A_GI", A_GI.raw_type());
+
+            auto print = [this](const std::string &name, const Scalar rows, const Scalar nnz, const Scalar n_ghosts) {
+                std::stringstream ss;
+                ss << "SchurComplement " << name << ", per process: rows mean " << comm.sum(rows) / comm.size()
+                   << ", max " << comm.max(rows) << "; entries mean " << comm.sum(nnz) / comm.size() << ", max "
+                   << comm.max(nnz) << "; ghost values mean " << comm.sum(n_ghosts) / comm.size() << ", max "
+                   << comm.max(n_ghosts) << "\n";
+                comm.root_print(ss.str(), utopia::out().stream());
+            };
+
+            Scalar nnz = 0, n_ghosts = 0;
+            product_IG.count(nnz, n_ghosts);
+            print("A_IG", A_IG.local_rows(), nnz, n_ghosts);
+            product_GG.count(nnz, n_ghosts);
+            print("A_GG", A_GG.local_rows(), nnz, n_ghosts);
+            product_GI.count(nnz, n_ghosts);
+            print("A_GI", A_GI.local_rows(), nnz, n_ghosts);
+        }
 
         /// Once for each matrix, so that apply does not have to compare layouts, which requires a global reduction
         void init_work_vectors() {
@@ -79,6 +209,10 @@ namespace utopia {
             if (is_eliminated) ISDestroy(&is_eliminated);
             if (is_dof) ISDestroy(&is_dof);
             A_II_inv = nullptr;
+
+            product_IG.destroy();
+            product_GG.destroy();
+            product_GI.destroy();
 
             destroy_matrices();
         }
@@ -315,6 +449,7 @@ namespace utopia {
         in.get("factorization", impl_->factorization);
         in.get("max_block_size", impl_->max_block_size);
         in.get("verbose", impl_->verbose);
+        in.get("profile", impl_->profile);
     }
 
     SchurComplement<PetscMatrix>::SchurComplement() : impl_(utopia::make_unique<Impl>()) {}
@@ -365,6 +500,7 @@ namespace utopia {
 
         if (!impl_->create_matrix_blocks(matrix) || !impl_->create_A_II_inverse()) return false;
         impl_->init_work_vectors();
+        if (impl_->profile) impl_->init_profile();
         return true;
     }
 
@@ -538,7 +674,14 @@ namespace utopia {
     }
 
     bool SchurComplement<PetscMatrix>::apply(const PetscVector &x, PetscVector &y) const {
-        impl_->temp_I = impl_->A_IG * x;
+        const bool profile = impl_->profile;
+        MPI_Comm raw_comm = impl_->comm.raw_comm();
+
+        if (profile) {
+            impl_->product_IG.apply(raw_comm, x, impl_->temp_I);
+        } else {
+            impl_->temp_I = impl_->A_IG * x;
+        }
 
         impl_->x_I.set(0.0);
 
@@ -555,8 +698,15 @@ namespace utopia {
         impl_->temp_I.restore_local_vector(impl_->temp_I_local);
         impl_->x_I.restore_local_vector(impl_->x_I_local);
 
-        y = impl_->A_GG * x;
-        impl_->x_G = impl_->A_GI * impl_->x_I;
+        if (profile) {
+            if (empty(y) || y.size() != impl_->A_GG.rows()) y.zeros(row_layout(impl_->A_GG));
+            impl_->product_GG.apply(raw_comm, x, y);
+            impl_->product_GI.apply(raw_comm, impl_->x_I, impl_->x_G);
+        } else {
+            y = impl_->A_GG * x;
+            impl_->x_G = impl_->A_GI * impl_->x_I;
+        }
+
         y -= impl_->x_G;
         return true;
     }

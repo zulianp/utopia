@@ -58,6 +58,14 @@ namespace utopia {
 
         void set_solver(const std::shared_ptr<LinearSolver<PetscMatrix, PetscVector>> &solver);
 
+        /**
+         * solver_package, type, precision, factorization, max_block_size: of the local solver for A_II
+         * verbose: describe the local problems
+         * profile: time the phases of apply: for each of the products with A_IG, A_GG and A_GI the waiting for the other
+         *          processes, the exchange of the ghost values and the local product, and the local solve in between.
+         *          The waiting is measured with an additional barrier before each product. Also prints the size of the
+         *          blocks for each matrix (default false)
+         */
         void read(Input &in) override;
 
         Size size() const override;

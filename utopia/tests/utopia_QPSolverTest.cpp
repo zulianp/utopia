@@ -479,6 +479,7 @@ namespace utopia {
             UTOPIA_RUN_TEST(Schur_galerkin);
             UTOPIA_RUN_TEST(BDD_coarse_space);
             UTOPIA_RUN_TEST(BDD_coarse_space_reuse);
+            UTOPIA_RUN_TEST(BDD_schur_profile);
             UTOPIA_RUN_TEST(poly_qp);
         }
 
@@ -973,6 +974,47 @@ namespace utopia {
                         }
                     }
                 }
+            }
+        }
+
+        // The timed products of the Schur complement give the same result, also if the matrix changes
+        void BDD_schur_profile() {
+            Matrix A;
+            Vector b, upper_bound;
+            create_diffusion_2D(40, 1., A, b, upper_bound);
+            Matrix A_scaled = 3. * A;
+            Vector b_scaled = 3. * b;
+
+            Vector reference;
+            for (bool profile : {false, true}) {
+                auto inner_solver = std::make_shared<MPRGP<Matrix, Vector>>();
+                BDDQPSolver<Matrix, Vector> solver(inner_solver);
+                auto params = param_list(param("infinity", 100.),
+                                         param("one_sided_interface", true),
+                                         param("use_preconditioner", true),
+                                         param("schur_complement", param_list(param("profile", profile))),
+                                         param("inner_solver",
+                                               param_list(param("atol", 1e-11),
+                                                          param("rtol", 1e-30),
+                                                          param("stol", 1e-30),
+                                                          param("max_it", 10000))));
+                solver.read(params);
+                solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
+
+                Vector x(layout(b), 0.);
+                utopia_test_assert(solver.solve(A, b, x));
+                check_optimality(A, b, upper_bound, x, 1e-9);
+
+                if (profile) {
+                    reference -= x;
+                    utopia_test_assert(Scalar(norm_infty(reference)) < 1e-9);
+                } else {
+                    reference = x;
+                }
+
+                x.set(0.);
+                utopia_test_assert(solver.solve(A_scaled, b_scaled, x));
+                check_optimality(A_scaled, b_scaled, upper_bound, x, 1e-9);
             }
         }
 
