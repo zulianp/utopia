@@ -45,6 +45,13 @@ namespace utopia {
 
         bool verbose{false};
 
+        /// Once for each matrix, so that apply does not have to compare layouts, which requires a global reduction
+        void init_work_vectors() {
+            temp_I.zeros(row_layout(A_IG));
+            x_I.zeros(row_layout(A_IG));
+            x_G.zeros(row_layout(A_GI));
+        }
+
         Impl() : solver_package(Factorization_t::default_package()), type("cholesky") {}
 
         static void copy_values(const PetscVector &x_from, PetscVector &x_to) {
@@ -318,11 +325,7 @@ namespace utopia {
                                                             PetscVector &out_restricted) {
         UTOPIA_TRACE_REGION_BEGIN("SchurComplement::apply_righthand_side");
 
-        if (empty(impl_->temp_I) || !layout(impl_->temp_I).same(row_layout(impl_->A_II))) {
-            impl_->temp_I.zeros(row_layout(impl_->A_IG));
-        } else {
-            impl_->temp_I.set(0.0);
-        }
+        impl_->temp_I.set(0.0);
 
         impl_->create_vector_blocks(rhs, out_eliminated, impl_->x_G);
 
@@ -360,7 +363,9 @@ namespace utopia {
             return false;
         }
 
-        return impl_->create_matrix_blocks(matrix) && impl_->create_A_II_inverse();
+        if (!impl_->create_matrix_blocks(matrix) || !impl_->create_A_II_inverse()) return false;
+        impl_->init_work_vectors();
+        return true;
     }
 
     void SchurComplement<PetscMatrix>::set_solver(
@@ -535,11 +540,7 @@ namespace utopia {
     bool SchurComplement<PetscMatrix>::apply(const PetscVector &x, PetscVector &y) const {
         impl_->temp_I = impl_->A_IG * x;
 
-        if (empty(impl_->x_I) || !layout(impl_->x_I).same(layout(impl_->temp_I))) {
-            impl_->x_I.zeros(layout(impl_->temp_I));
-        } else {
-            impl_->x_I.set(0.0);
-        }
+        impl_->x_I.set(0.0);
 
         impl_->temp_I.create_local_vector(impl_->temp_I_local);
         impl_->x_I.create_local_vector(impl_->x_I_local);
