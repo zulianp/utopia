@@ -28,6 +28,7 @@
 #include "utopia_ShiftedPenaltyQPSolver_impl.hpp"
 
 #ifdef UTOPIA_ENABLE_PETSC
+#include "utopia_DenseBlockInverse.hpp"
 #include "utopia_petsc_BDDLinearSolver.hpp"
 #include "utopia_petsc_BDDOperator.hpp"
 #include "utopia_petsc_BDDQPSolver.hpp"
@@ -1150,7 +1151,10 @@ namespace utopia {
                         std::vector<std::shared_ptr<SkeletonCoarseSpace>> coarse;
                         std::vector<std::shared_ptr<MPRGP<Matrix, Vector>>> inner;
                         std::vector<SizeType> iterations;
-                        for (std::string exchange : {"allreduce", "nested"}) {
+                        std::vector<std::pair<std::string, std::string>> variants{
+                            {"allreduce", "none"}, {"nested", "none"}, {"nested", "double"}, {"nested", "single"}};
+                        if (DenseBlockInverse::is_half_available()) variants.push_back({"nested", "half"});
+                        for (auto &variant : variants) {
                             auto inner_solver = std::make_shared<MPRGP<Matrix, Vector>>();
                             BDDQPSolver<Matrix, Vector> solver(inner_solver);
                             auto params = param_list(param("infinity", 100.),
@@ -1161,7 +1165,8 @@ namespace utopia {
                                                      param("coarse_space",
                                                            param_list(param("groups", groups),
                                                                       param("block_modes", block_modes),
-                                                                      param("exchange", exchange),
+                                                                      param("exchange", variant.first),
+                                                                      param("block_inverse", variant.second),
                                                                       param("verbose", verbose))),
                                                      param("inner_solver",
                                                            param_list(param("atol", 1e-11),
@@ -1184,27 +1189,33 @@ namespace utopia {
                         }
 
                         // More than two applications, because two buffers alternate
-                        Scalar error = 0.;
-                        for (int k = 1; k <= 5; ++k) {
-                            Vector r(layout(*coarse[0]->inverse_diagonal()), 0.), z_reference, z;
-                            {
-                                auto rr = range(r);
-                                Write<Vector> write(r);
-                                for (SizeType i = rr.begin(); i < rr.end(); ++i) r.set(i, std::sin(Scalar(k * i + k)));
+                        for (std::size_t v = 1; v < variants.size(); ++v) {
+                            Scalar error = 0.;
+                            for (int k = 1; k <= 5; ++k) {
+                                Vector r(layout(*coarse[0]->inverse_diagonal()), 0.), z_reference, z;
+                                {
+                                    auto rr = range(r);
+                                    Write<Vector> write(r);
+                                    for (SizeType i = rr.begin(); i < rr.end(); ++i) {
+                                        r.set(i, std::sin(Scalar(k * i + k)));
+                                    }
+                                }
+                                utopia_test_assert(coarse[0]->apply(r, z_reference));
+                                utopia_test_assert(coarse[v]->apply(r, z));
+                                const Scalar size = norm_infty(z_reference);
+                                z -= z_reference;
+                                error = std::max(error, Scalar(norm_infty(z)) / size);
                             }
-                            utopia_test_assert(coarse[0]->apply(r, z_reference));
-                            utopia_test_assert(coarse[1]->apply(r, z));
-                            const Scalar size = norm_infty(z_reference);
-                            z -= z_reference;
-                            error = std::max(error, Scalar(norm_infty(z)) / size);
-                        }
 
-                        if (verbose && A.comm().rank() == 0) {
-                            utopia::out() << "BDD nested, blocks " << num_blocks << ", groups \"" << groups
-                                          << "\", block modes " << block_modes << ": difference " << error << ", "
-                                          << iterations[1] << " iterations, reference " << iterations[0] << "\n";
+                            const std::string precision = variants[v].second;
+                            if (verbose && A.comm().rank() == 0) {
+                                utopia::out() << "BDD nested, blocks " << num_blocks << ", groups \"" << groups
+                                              << "\", block modes " << block_modes << ", inverse " << precision
+                                              << ": difference " << error << ", " << iterations[v]
+                                              << " iterations, reference " << iterations[0] << "\n";
+                            }
+                            utopia_test_assert(error < (precision == "half" ? 1e-1 : precision == "single" ? 1e-4 : 1e-10));
                         }
-                        utopia_test_assert(error < 1e-10);
                     }
                 }
             }

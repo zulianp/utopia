@@ -1,5 +1,6 @@
 #include "utopia_petsc_SkeletonCoarseSpace.hpp"
 
+#include "utopia_DenseBlockInverse.hpp"
 #include "utopia_Instance.hpp"
 #include "utopia_Tracer.hpp"
 #include "utopia_make_unique.hpp"
@@ -121,6 +122,48 @@ namespace utopia {
             }
 
             return false;
+        }
+
+        /**
+         * Functions of different blocks can be linearly dependent, e.g., if the blocks share all their nodes. Then the
+         * matrix is singular: a solve with the factor still gives the right correction, because the right-hand side is
+         * consistent, but the explicit inverse is useless. The eigenvectors v of the matrix scaled by its diagonal with
+         * (almost) zero eigenvalue are the combinations that give the zero function, and lambda_max v v^T is added for
+         * each of them. This makes the matrix regular and does not change the correction.
+         * @return the number of such combinations, or -1 if the eigenvalues cannot be computed
+         */
+        int regularize_dependent(const int n, const double tol, std::vector<double> &A, double &condition) {
+            condition = 1.;
+            if (n == 0) return 0;
+
+            std::vector<double> scale(n), V(A.size()), lambda(n);
+            for (int i = 0; i < n; ++i) {
+                const double a = A[i + std::size_t(i) * n];
+                scale[i] = a > 0. ? std::sqrt(a) : 1.;
+            }
+
+            for (int j = 0; j < n; ++j) {
+                for (int i = 0; i < n; ++i) {
+                    V[i + std::size_t(j) * n] = A[i + std::size_t(j) * n] / (scale[i] * scale[j]);
+                }
+            }
+
+            PetscBLASInt bn = n, lwork = 34 * n, info = 0;
+            std::vector<double> work(lwork);
+            LAPACKsyev_("V", "L", &bn, V.data(), &bn, lambda.data(), work.data(), &lwork, &info);
+            if (info != 0 || lambda[n - 1] <= 0.) return -1;
+
+            int k = 0;
+            for (; k < n && lambda[k] <= tol * lambda[n - 1]; ++k) {
+                const double *v = &V[std::size_t(k) * n];
+                for (int j = 0; j < n; ++j) {
+                    const double f = lambda[n - 1] * v[j] * scale[j];
+                    for (int i = 0; i < n; ++i) A[i + std::size_t(j) * n] += f * v[i] * scale[i];
+                }
+            }
+
+            condition = k < n ? lambda[n - 1] / lambda[k] : 1.;
+            return k;
         }
 
         void cholesky_solve(const int n, const std::vector<double> &L, double *b) {
@@ -796,6 +839,55 @@ namespace utopia {
             double *slots{nullptr};          // two buffers of total entries, alternating between applications
             int parity{0};
 
+            // Replaces the factor, for a level that is coupled only within the process
+            std::shared_ptr<DenseBlockInverse> inverse;
+            std::vector<double> rhs;
+            int n_dependent{0};
+            double condition{1.};
+
+            /// Stores the inverse of the matrix in factor (before the factorization). false: not positive definite
+            bool init_inverse(const std::string &precision) {
+                std::vector<double> A(factor.size());
+                for (int r = 0; r < n; ++r) {
+                    for (int c = 0; c < n; ++c) {
+                        A[r + std::size_t(c) * n] =
+                            0.5 * (factor[r + std::size_t(c) * n] + factor[c + std::size_t(r) * n]);
+                    }
+                }
+
+                n_dependent = regularize_dependent(n, precision == "double" ? 1e-10 : 1e-6, A, condition);
+                if (n_dependent < 0) return false;
+
+                std::vector<int> row_ptr(1, 0), cols;
+                std::vector<double> vals;
+                for (int r = 0; r < n; ++r) {
+                    for (int c = r; c < n; ++c) {
+                        const double v = A[r + std::size_t(c) * n];
+                        if (v == 0. && r != c) continue;
+                        cols.push_back(c);
+                        vals.push_back(v);
+                    }
+                    row_ptr.push_back(int(cols.size()));
+                }
+
+                inverse = std::make_shared<DenseBlockInverse>();
+                inverse->set_precision(DenseBlockInverse::precision_from_string(precision));
+                inverse->set_max_block_size(std::max(n, 1));
+                if (!inverse->initialize(n, row_ptr.data(), cols.data(), vals.data())) inverse = nullptr;
+                rhs.resize(n);
+                return inverse != nullptr;
+            }
+
+            /// Solves with the entries of buffer and overwrites them
+            void solve() {
+                if (inverse) {
+                    std::swap(rhs, buffer);
+                    inverse->apply(rhs.data(), buffer.data());
+                } else {
+                    cholesky_solve(n, factor, buffer.data());
+                }
+            }
+
             void free_comm() {
                 if (win != MPI_WIN_NULL) {
                     MPI_Win_unlock_all(win);
@@ -891,6 +983,8 @@ namespace utopia {
         void clear() {
             is_set_up = false;
             nested = nullptr;
+            block_T.clear();
+            block_k.clear();
             for (auto &l : levels) l.free_comm();
             levels.clear();
             S_Z = nullptr;
@@ -923,7 +1017,43 @@ namespace utopia {
         std::vector<Level> levels;
 
         std::unique_ptr<NestedExchange> nested;  // exchange: nested, the levels have only their sizes then
-        std::vector<std::vector<double>> block_T;
+
+        // The functions of each block as combinations of its modes (n_modes x block_k), one after the other
+        std::vector<double> block_T;
+        std::vector<int> block_k;
+
+        std::string block_inverse{"none"};
+
+        /// The block level for exchange: nested, from the sums of each block to its coefficients
+        template <int N>
+        void solve_blocks() {
+            auto &ne = *nested;
+            auto &l = levels[0];
+            const int m = N > 0 ? N : ne.n_modes;
+            const int n_blocks = int(block_k.size());
+
+            const double *T = block_T.data();
+            double *f = l.buffer.data();
+            for (int b = 0; b < n_blocks; ++b) {
+                const double *sums = &ne.block_sums[std::size_t(b) * m];
+                for (int c = 0; c < block_k[b]; ++c, T += m) {
+                    double v = 0.;
+                    for (int p = 0; p < m; ++p) v += T[p] * sums[p];
+                    *f++ = v;
+                }
+            }
+
+            l.solve();
+
+            T = block_T.data();
+            const double *x = l.buffer.data();
+            for (int b = 0; b < n_blocks; ++b) {
+                double *coefficients = &ne.block_coefficients[std::size_t(b) * m];
+                for (int c = 0; c < block_k[b]; ++c, T += m, ++x) {
+                    for (int p = 0; p < m; ++p) coefficients[p] += T[p] * *x;
+                }
+            }
+        }
     };
 
     SkeletonCoarseSpace::SkeletonCoarseSpace() : impl_(utopia::make_unique<Impl>()) {}
@@ -938,11 +1068,21 @@ namespace utopia {
         in.get("profile", impl_->profile);
         in.get("exchange", impl_->exchange);
         in.get("reuse", impl_->reuse);
+        in.get("block_inverse", impl_->block_inverse);
         impl_->is_set_up = false;  // the settings may have changed
 
         if (impl_->exchange != "auto" && impl_->exchange != "allgather" && impl_->exchange != "allreduce" &&
             impl_->exchange != "nested") {
             Utopia::Abort("SkeletonCoarseSpace: exchange must be auto, nested, allgather or allreduce");
+        }
+
+        if (impl_->block_inverse != "none" && impl_->block_inverse != "double" && impl_->block_inverse != "single" &&
+            impl_->block_inverse != "half") {
+            Utopia::Abort("SkeletonCoarseSpace: block_inverse must be none, double, single or half");
+        }
+
+        if (impl_->block_inverse == "half" && !DenseBlockInverse::is_half_available()) {
+            Utopia::Abort("SkeletonCoarseSpace: the compiler does not support half precision (_Float16)");
         }
 
         if (impl_->combination != "additive" && impl_->combination != "multiplicative") {
@@ -959,6 +1099,7 @@ namespace utopia {
         ptr->impl_->profile = impl_->profile;
         ptr->impl_->exchange = impl_->exchange;
         ptr->impl_->reuse = impl_->reuse;
+        ptr->impl_->block_inverse = impl_->block_inverse;
         return ptr;
     }
 
@@ -1437,7 +1578,12 @@ namespace utopia {
                 const PetscInt local = c - column_start;
                 return local >= 0 && local < n_block_functions ? int(local) : -1;
             });
-            ok = factorize(level) && ok;
+
+            if (impl_->block_inverse != "none" && level.n > 0 && level.init_inverse(impl_->block_inverse)) {
+                std::vector<double>().swap(level.factor);
+            } else {
+                ok = factorize(level) && ok;
+            }
 
             level.buffer.resize(level.n);
             impl_->levels.push_back(std::move(level));
@@ -1525,7 +1671,8 @@ namespace utopia {
         if (multiplicative) impl_->S_Z = S_Z;
 
         if (nested) {
-            impl_->block_T = block_T;
+            for (auto &T : block_T) impl_->block_T.insert(impl_->block_T.end(), T.begin(), T.end());
+            impl_->block_k = block_k;
             for (auto &l : impl_->levels) {  // only the factor of the block level is needed
                 std::vector<int>().swap(l.rowptr);
                 std::vector<int>().swap(l.colidx);
@@ -1551,7 +1698,15 @@ namespace utopia {
             for (auto &l : impl_->levels) {
                 if (l.comm == MPI_COMM_SELF) {
                     ss << " " << l.name << ": " << pc.sum(SizeType(l.n)) << " functions, at most "
-                       << pc.max(SizeType(l.n)) << " per process;";
+                       << pc.max(SizeType(l.n)) << " per process";
+                    if (impl_->block_inverse != "none") {
+                        ss << " (inverse in " << impl_->block_inverse << " precision, at most "
+                           << pc.max(l.inverse ? l.inverse->stored_bytes() : 0.) / 1024. << " KB, "
+                           << pc.sum(SizeType(std::max(l.n_dependent, 0))) << " dependent functions, condition number "
+                           << pc.max(l.condition) << ", " << pc.sum(SizeType(l.n > 0 && !l.inverse))
+                           << " processes with the factor)";
+                    }
+                    ss << ";";
                 } else {
                     const char *how = impl_->nested                                  ? "nested"
                                       : l.exchange == Impl::Level::Exchange::shared      ? "shared memory"
@@ -1628,28 +1783,7 @@ namespace utopia {
 
             region("solve(blocks)");
             std::fill(ne.block_coefficients.begin(), ne.block_coefficients.end(), 0.);
-            if (!impl.block_T.empty()) {
-                auto &l = impl.levels[0];
-                std::size_t f = 0;
-                for (std::size_t b = 0; b < impl.block_T.size(); ++b) {
-                    const auto &T = impl.block_T[b];
-                    for (std::size_t c = 0; c < T.size(); c += n_modes, ++f) {
-                        double v = 0.;
-                        for (int p = 0; p < n_modes; ++p) v += T[c + p] * ne.block_sums[b * n_modes + p];
-                        l.buffer[f] = v;
-                    }
-                }
-
-                cholesky_solve(l.n, l.factor, l.buffer.data());
-
-                f = 0;
-                for (std::size_t b = 0; b < impl.block_T.size(); ++b) {
-                    const auto &T = impl.block_T[b];
-                    for (std::size_t c = 0; c < T.size(); c += n_modes, ++f) {
-                        for (int p = 0; p < n_modes; ++p) ne.block_coefficients[b * n_modes + p] += T[c + p] * l.buffer[f];
-                    }
-                }
-            }
+            if (!impl.block_k.empty()) n_modes == 6 ? impl.solve_blocks<6>() : impl.solve_blocks<0>();
             end();
 
             region("roles(nested)");
@@ -1759,7 +1893,7 @@ namespace utopia {
                 }
 
                 begin("solve", l);
-                cholesky_solve(l.n, l.factor, l.buffer.data());
+                l.solve();
                 end();
 
                 begin("prolong", l);
@@ -1845,7 +1979,7 @@ namespace utopia {
                 MPI_Allreduce(MPI_IN_PLACE, l.buffer.data(), l.n, MPI_DOUBLE, MPI_SUM, l.comm);
             }
 
-            cholesky_solve(l.n, l.factor, l.buffer.data());
+            l.solve();
 
             for (int i = 0; i < n_rows; ++i) {
                 for (int k = l.rowptr[i]; k < l.rowptr[i + 1]; ++k) {

@@ -67,6 +67,10 @@ namespace utopia {
          *              until the sums of the others arrive. One process of each group, another one for each level,
          *              adds up the sums of its group, communicates with the other nodes and computes the coefficients
          *              of the group. The groups have to lie within a node, otherwise auto is used.
+         * block_inverse: how the coarse problem of the blocks of a process is solved. none (default): Cholesky factor;
+         *              double, single, half: the inverse in this precision, of which half is stored because it is
+         *              symmetric. The solution of the problem does not depend on it, since only the preconditioner
+         *              changes.
          * profile:     time each phase of each level in the application (restriction, waiting for the group, exchange,
          *              solve, prolongation), with an additional barrier per level with groups, except for
          *              nested (default false)
