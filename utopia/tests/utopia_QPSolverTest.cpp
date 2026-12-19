@@ -1,3 +1,4 @@
+#include <sstream>
 #include "utopia_Testing.hpp"
 
 #include "utopia.hpp"
@@ -472,6 +473,7 @@ namespace utopia {
             UTOPIA_RUN_TEST(MPRGP_boundary_values);
             UTOPIA_RUN_TEST(MPRGP_inaccurate_eigenvalue);
             UTOPIA_RUN_TEST(MPRGP_kernels);
+            UTOPIA_RUN_TEST(MPRGP_single_reduction);
             UTOPIA_RUN_TEST(MPRGP_multigrid);
             UTOPIA_RUN_TEST(BDD_multigrid_options);
             UTOPIA_RUN_TEST(BDD_local_solver_options);
@@ -724,6 +726,58 @@ namespace utopia {
             Vector ref_p = fi - Scalar(0.3) * p;
             Kernels::direction(fi, 0.3, p);
             utopia_test_assert(same(p, ref_p));
+        }
+
+        /// One reduction for each step: the same solution, and about the same number of iterations
+        void MPRGP_single_reduction() {
+            for (const double boundary_value : {0., 1.}) {
+                Matrix A;
+                Vector b, upper_bound;
+                create_diffusion_2D(40, boundary_value, A, b, upper_bound);
+
+                for (const bool scaling : {false, true}) {
+                    // Without recomputing, with the default, and computing A p for each step
+                    Vector reference;
+                    SizeType reference_iterations = 0;
+
+                    for (const int recompute_every : {0, 1000000, 50, 1}) {
+                        MPRGP<Matrix, Vector> solver;
+                        auto params = param_list(param("use_diagonal_scaling", scaling),
+                                                 param("single_reduction", recompute_every > 0),
+                                                 param("recompute_every", recompute_every),
+                                                 param("atol", 1e-11),
+                                                 param("rtol", 1e-30),
+                                                 param("stol", 1e-30),
+                                                 param("max_it", 10000));
+                        solver.read(params);
+                        solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
+
+                        Vector x(layout(b), 0.);
+                        utopia_test_assert(solver.solve(A, b, x));
+                        check_optimality(A, b, upper_bound, x, 1e-10);
+
+                        const SizeType iterations = solver.solution_status().iterates;
+
+                        std::stringstream ss;
+                        ss << "MPRGP, boundary value " << boundary_value << ", scaling " << scaling << ", "
+                           << (recompute_every ? "single reduction, A p every " + std::to_string(recompute_every)
+                                               : std::string("two reductions"))
+                           << ": " << iterations << " iterations\n";
+                        x.comm().root_print(ss.str(), utopia::out().stream());
+
+                        if (recompute_every == 0) {
+                            reference = x;
+                            reference_iterations = iterations;
+                        } else {
+                            x -= reference;
+                            utopia_test_assert(Scalar(norm_infty(x)) < 1e-9);
+                            // The loop with two reductions also varies by about 10 % with the number of processes, because the
+                            // expansion steps depend on the rounding errors
+                            utopia_test_assert(iterations <= reference_iterations + reference_iterations / 4);
+                        }
+                    }
+                }
+            }
         }
 
         void MPRGP_multigrid() {

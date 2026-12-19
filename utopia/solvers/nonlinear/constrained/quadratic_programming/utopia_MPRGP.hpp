@@ -62,6 +62,9 @@ namespace utopia {
             in.get("hardik_variant", hardik_variant_);
             in.get("use_right_preconditioner", use_right_preconditioner_);
             in.get("use_diagonal_scaling", use_diagonal_scaling_);
+            in.get("print_every", print_every_);
+            in.get("single_reduction", single_reduction_);
+            in.get("recompute_every", recompute_every_);
         }
 
         void print_usage(std::ostream &os) const override {
@@ -75,6 +78,19 @@ namespace utopia {
                 "bool",
                 "Precondition the conjugate gradient steps with the inverse of the matrix diagonal.",
                 "false");
+            this->print_param_usage(
+                os, "print_every", "int", "With verbose, print one of this number of iterations, and the last.", "1");
+            this->print_param_usage(os,
+                                    "single_reduction",
+                                    "bool",
+                                    "One global reduction for each conjugate gradient step (PETSc backend).",
+                                    "false");
+            this->print_param_usage(
+                os,
+                "recompute_every",
+                "int",
+                "With single_reduction, compute A p with the operator after this number of recurrences.",
+                "50");
         }
 
         MPRGP *clone() const override {
@@ -175,6 +191,10 @@ namespace utopia {
             this->project(*lb, *ub, x);
 
             const bool rprecond = preconditioner && use_right_preconditioner_;
+
+            if (Kernels::enabled && single_reduction_ && !rprecond && !hardik_variant_) {
+                return solve_single_reduction(Fused(), A, rhs, *lb, *ub, x);
+            }
 
             if (rprecond) {
                 // Preconditioning 1)
@@ -316,10 +336,7 @@ namespace utopia {
 
                 it++;
 
-                if (this->verbose()) {
-                    PrintInfo::print_iter_status(it, {gnorm, gnorm / gnorm0});
-                }
-
+                print_iteration(it, gnorm, gnorm / gnorm0);
                 converged = this->check_convergence(it, gnorm, gnorm / gnorm0, 1);
             }
 
@@ -478,6 +495,205 @@ namespace utopia {
         }
 
     private:
+        /// The other processes wait for the one that prints, hence the output can be reduced with print_every
+        void print_iteration(const SizeType it, const Scalar gnorm, const Scalar rel_norm) const {
+            if (!this->verbose()) return;
+
+            const bool is_last = gnorm < this->atol() || rel_norm < this->rtol() || it >= this->max_it();
+            if (it == 1 || is_last || print_every_ <= 1 || it % print_every_ == 0) {
+                PrintInfo::print_iter_status(it, {gnorm, rel_norm});
+            }
+        }
+
+        bool solve_single_reduction(std::false_type,
+                                    const Operator<Vector> &,
+                                    const Vector &,
+                                    const Vector &,
+                                    const Vector &,
+                                    Vector &) {
+            assert(false);
+            return false;
+        }
+
+        /**
+         * The same steps as in solve, with one global reduction for each conjugate gradient step instead of two.
+         *
+         * The operator is applied to the preconditioned free gradient d, and A p follows from the recurrence of p:
+         *   p = d - c p_old,  A p = A d - c A p_old,  p^T A p = d^T A d - c d^T A p_old,  c = d^T A p_old / p_old^T A p_old
+         * Hence all the scalar products of a step are available after A d. Whether the step is feasible is only known
+         * after a reduction. Therefore, the step is taken, and the next reduction tells if any process has found a
+         * shorter limit. In this case the step is shortened and followed by the expansion step. After an expansion, the
+         * limit of the next step is computed in advance, since expansion steps tend to come one after the other.
+         *
+         * A p is computed with the operator after recompute_every recurrences, and the gradient before returning, which
+         * limits the accumulation of rounding errors.
+         *
+         * A step that has to be shortened wastes one product with the operator and one application of the
+         * preconditioner. Hence this is slower than two reductions if many steps reach the bounds.
+         */
+        bool solve_single_reduction(std::true_type,
+                                    const Operator<Vector> &A,
+                                    const Vector &rhs,
+                                    const Vector &lb,
+                                    const Vector &ub,
+                                    Vector &x) {
+            const Vector &d = face_preconditioner_ ? z : fi;
+            Vector &Ad = Abeta;
+
+            Scalar alpha = 0, alpha_bar = -1, pAp = 0, local_bb = 0, local_ff = 0, gnorm0 = -1;
+            Scalar too_long = 0;             // 1 if the last step is infeasible for this process
+            bool conjugate = false;          // the last step was a conjugate gradient step
+            bool is_checked = true;          // compute the limit of the next step in advance
+            bool is_first = true, is_exact = true;
+            SizeType it = 0, n_recurrences = 0;
+            SizeType n_expansion = 0, n_proportioning = 0, n_shortened = 0, n_recomputed = 0;
+
+            auto gradients = [&]() {
+                Kernels::split(lb, ub, x, g, fi, beta, local_ff, local_bb);
+                precondition_in_face(x, lb, ub);
+            };
+
+            auto exact_gradient = [&]() {
+                A.apply(x, Ax);
+                g = Ax - rhs;
+            };
+
+            // From the boundary of the face
+            auto expansion = [&]() {
+                if (alpha_bar < 0) alpha_bar = 1.95 / this->power_method(A);
+                this->get_fi(x, g, lb, ub, fi);
+                projected_gradient_step(A, lb, ub, x, alpha_bar);
+                conjugate = false;
+                is_checked = true;
+                ++n_expansion;
+            };
+
+            auto finish = [&](const bool ret) {
+                if (this->verbose() && mpi_world_rank() == 0) {
+                    utopia::out() << "MPRGP steps: " << it << ", expansion " << n_expansion << " (" << n_shortened
+                                  << " after the step), proportioning " << n_proportioning << ", A p recomputed "
+                                  << n_recomputed << "\n";
+                }
+                return ret;
+            };
+
+            exact_gradient();
+            gradients();
+
+            while (true) {
+                A.apply(d, Ad);
+
+                Scalar v[7] = {local_bb, local_ff, too_long, 0, 0, 0, 0};
+                Kernels::products(d, Ad, p, Ap, g, &v[3]);
+                Kernels::sum(x, 7, v);
+                const Scalar beta_beta = v[0], fi_fi = v[1], d_Ap = v[3], d_Ad = v[4], g_d = v[5], g_p = v[6];
+
+                if (v[2] > 0) {
+                    // Back to the boundary of the face. The local limit was kept in limit_
+                    const Scalar alpha_f = Kernels::min(x, limit_);
+                    x += (alpha - alpha_f) * p;
+                    g += (alpha - alpha_f) * Ap;
+                    too_long = 0;
+                    ++n_shortened;
+                    expansion();
+                    gradients();
+                    continue;
+                }
+
+                const Scalar gnorm = std::sqrt(beta_beta + fi_fi);
+
+                if (!is_first) {
+                    if (it == 0) gnorm0 = gnorm;
+                    const bool is_small = gnorm < this->atol() || gnorm < this->rtol() * gnorm0;
+
+                    if (is_small && !is_exact) {
+                        // The recurrences might have lost accuracy: continue from the exact gradient in this case
+                        exact_gradient();
+                        Kernels::split(lb, ub, x, g, fi, beta, local_ff, local_bb);
+                        Scalar exact[2] = {local_bb, local_ff};
+                        Kernels::sum(x, 2, exact);
+                        is_exact = true;
+
+                        if (std::sqrt(exact[0] + exact[1]) > 2 * gnorm) {
+                            precondition_in_face(x, lb, ub);
+                            conjugate = false;
+                            continue;
+                        }
+                    }
+
+                    ++it;
+                    print_iteration(it, gnorm, gnorm / gnorm0);
+                    if (this->check_convergence(it, gnorm, gnorm / gnorm0, 1)) return finish(true);
+                }
+
+                is_first = false;
+
+                if (beta_beta <= fi_fi) {
+                    const Scalar c = conjugate ? d_Ap / pAp : Scalar(0);
+                    pAp = d_Ad - c * d_Ap;
+                    Scalar gp = g_d - c * g_p;
+
+                    if (conjugate) {
+                        Kernels::direction(d, c, p);
+                    } else {
+                        p = d;
+                        n_recurrences = 0;
+                    }
+
+                    // The difference loses digits if d is almost parallel to the old direction
+                    if (conjugate && (++n_recurrences >= recompute_every_ || pAp <= 1e-8 * d_Ad)) {
+                        A.apply(p, Ap);
+                        dots(p, Ap, pAp, g, p, gp);
+                        n_recurrences = 0;
+                        ++n_recomputed;
+                    } else if (conjugate) {
+                        Kernels::direction(Ad, c, Ap);
+                    } else {
+                        Ap = Ad;
+                    }
+
+                    // detecting negative curvature
+                    if (pAp <= 0.0) return finish(true);
+
+                    alpha = gp / pAp;
+                    limit_ = Kernels::max_step(x, p, lb, ub);
+                    is_exact = false;
+
+                    if (is_checked) {
+                        const Scalar alpha_f = Kernels::min(x, limit_);
+                        is_checked = false;
+
+                        if (alpha > alpha_f) {
+                            x -= alpha_f * p;
+                            g -= alpha_f * Ap;
+                            expansion();
+                            gradients();
+                            continue;
+                        }
+                    }
+
+                    Kernels::step(alpha, p, Ap, lb, ub, x, g, fi, beta, local_ff, local_bb);
+                    too_long = alpha > limit_ ? 1 : 0;
+                    conjugate = true;
+                    precondition_in_face(x, lb, ub);
+                } else {
+                    // Proportioning step, Ad is not needed
+                    A.apply(beta, Ax);
+
+                    Scalar g_beta, beta_Abeta;
+                    dots(g, beta, g_beta, beta, Ax, beta_Abeta);
+                    if (beta_Abeta <= 0.0) return finish(true);
+
+                    x -= (g_beta / beta_Abeta) * beta;
+                    g -= (g_beta / beta_Abeta) * Ax;
+                    conjugate = false;
+                    is_exact = false;
+                    ++n_proportioning;
+                    gradients();
+                }
+            }
+        }
+
         /// Scalar products for the step along p, and the longest step that is feasible
         void curvature(std::false_type,
                        const Vector &x,
@@ -689,6 +905,11 @@ namespace utopia {
         bool hardik_variant_{false};
         bool use_right_preconditioner_{true};
         bool use_diagonal_scaling_{false};
+
+        SizeType print_every_{1};
+        bool single_reduction_{false};
+        SizeType recompute_every_{50};
+        Scalar limit_{0};
 
         std::shared_ptr<Preconditioner<Vector>> face_preconditioner_;
     };

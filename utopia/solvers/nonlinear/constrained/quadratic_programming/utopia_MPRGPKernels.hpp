@@ -144,6 +144,57 @@ namespace utopia {
             return ret;
         }
 
+        /// The longest step for which x - alpha p is feasible (only for the local entries)
+        static Scalar max_step(const Vector &x, const Vector &p, const Vector &lb, const Vector &ub) {
+            auto v_x = const_local_view_device(x), v_p = const_local_view_device(p), v_lb = const_local_view_device(lb),
+                 v_ub = const_local_view_device(ub);
+
+            const SizeType n = x.local_size();
+            const Scalar *xx = data(v_x, n), *pp = data(v_p, n), *ll = data(v_lb, n), *uu = data(v_ub, n);
+
+            Scalar a = 1e15;
+            for (SizeType i = 0; i < n; ++i) {
+                const Scalar distance = pp[i] > 0 ? xx[i] - ll[i] : uu[i] - xx[i];
+                const Scalar length = std::abs(pp[i]);
+                if (length > 0 && distance < a * length) a = distance / length;
+            }
+
+            return a;
+        }
+
+        /// d^T Ap, d^T Ad, g^T d, g^T p (only local sums)
+        static void products(const Vector &d,
+                             const Vector &Ad,
+                             const Vector &p,
+                             const Vector &Ap,
+                             const Vector &g,
+                             Scalar *values) {
+            auto v_d = const_local_view_device(d), v_Ad = const_local_view_device(Ad), v_p = const_local_view_device(p),
+                 v_Ap = const_local_view_device(Ap), v_g = const_local_view_device(g);
+
+            const SizeType n = d.local_size();
+            const Scalar *dd = data(v_d, n), *Dd = data(v_Ad, n), *pp = data(v_p, n), *Pp = data(v_Ap, n),
+                         *gg = data(v_g, n);
+
+            Scalar d_Ap = 0, d_Ad = 0, g_d = 0, g_p = 0;
+            for (SizeType i = 0; i < n; ++i) {
+                d_Ap += dd[i] * Pp[i];
+                d_Ad += dd[i] * Dd[i];
+                g_d += gg[i] * dd[i];
+                g_p += gg[i] * pp[i];
+            }
+
+            values[0] = d_Ap;
+            values[1] = d_Ad;
+            values[2] = g_d;
+            values[3] = g_p;
+        }
+
+        static Scalar min(const Vector &x, Scalar value) {
+            MPI_Allreduce(MPI_IN_PLACE, &value, 1, MPIType<Scalar>::value(), MPI_MIN, x.comm().raw_comm());
+            return value;
+        }
+
         /// p = d - c p
         static void direction(const Vector &d, const Scalar c, Vector &p) {
             auto v_d = const_local_view_device(d);
