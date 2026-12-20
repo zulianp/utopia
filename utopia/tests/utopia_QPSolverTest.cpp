@@ -812,8 +812,32 @@ namespace utopia {
             std::unique_ptr<MultigridMPRGP> cloned(multigrid.clone());
 
             const SizeType iterations = solve(multigrid);
-            utopia_test_assert(iterations < solve(plain));
+            const SizeType plain_iterations = solve(plain);
+            utopia_test_assert(iterations < plain_iterations);
             utopia_test_assert(iterations == solve(*cloned));
+
+            // With a near null space. The second mode depends on the first one, and has to be dropped.
+            auto ones = std::make_shared<Vector>(layout(b), 1.);
+            auto twos = std::make_shared<Vector>(layout(b), 2.);
+            auto linear = std::make_shared<Vector>(layout(b), 0.);
+            {
+                auto view = view_device(*linear);
+                parallel_for(
+                    range_device(*linear), UTOPIA_LAMBDA(const SizeType i) { view.set(i, (i % 40) / 39.); });
+            }
+
+            for (const auto &modes : std::vector<std::vector<std::shared_ptr<Vector>>>{{ones, twos}, {ones, linear}}) {
+                MultigridMPRGP with_modes;
+                with_modes.read(params);
+                with_modes.set_near_null_space(modes);
+                const SizeType iterations_with_modes = solve(with_modes);
+                utopia_test_assert(iterations_with_modes < plain_iterations);
+
+                if (verbose && A.comm().rank() == 0) {
+                    utopia::out() << "MPRGP multigrid with modes: " << iterations_with_modes << " iterations, without "
+                                  << iterations << ", diagonal " << plain_iterations << "\n";
+                }
+            }
         }
 
         void BDD_skeleton() {

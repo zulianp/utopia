@@ -69,6 +69,13 @@ namespace utopia {
 
         bool apply(const PetscVector &rhs, PetscVector &sol) override;
 
+        /**
+         * Displacements with (almost) no energy, e.g., the rigid body modes. GAMG builds its coarser levels from them.
+         * Without them it uses only the constant vectors, which is a poor choice for elasticity. They are used the next
+         * time that the hierarchy is built.
+         */
+        void set_near_null_space(const std::vector<std::shared_ptr<PetscVector>> &modes);
+
         /// To be called after each solve. It decides if the hierarchy has to be built again in the next call of init.
         void report_iterations(const SizeType iterations);
 

@@ -47,6 +47,10 @@ namespace utopia {
         return ok;
     }
 
+    void MultigridMPRGP::set_near_null_space(const std::vector<std::shared_ptr<PetscVector>> &modes) {
+        multigrid_->set_near_null_space(modes);
+    }
+
     void MultigridMPRGP::init_multigrid() {
         UTOPIA_TRACE_SCOPE("MultigridMPRGP::init_multigrid");
 

@@ -33,6 +33,9 @@ namespace utopia {
 
         bool apply(const PetscVector &rhs, PetscVector &x) override;
 
+        /// The modes (e.g., the rigid body modes) are represented exactly by the coarser levels of the multigrid
+        void set_near_null_space(const std::vector<std::shared_ptr<PetscVector>> &modes) override;
+
     private:
         // Bounds with a larger absolute value are treated as if they were not there
         Scalar infinity_{1000};

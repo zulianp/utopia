@@ -21,6 +21,8 @@ namespace utopia {
         bool is_outdated{false};
         SizeType reference_iterations{-1};
 
+        std::vector<std::shared_ptr<PetscVector>> near_null_space;
+
         // Dofs that are not part of the hierarchy
         std::vector<bool> is_removed;
 
@@ -144,6 +146,56 @@ namespace utopia {
             return matrix.comm().min(ret);
         }
 
+        // The modes without the removed dofs, orthonormalized as required by petsc
+        void attach_near_null_space(const std::vector<PetscInt> &removed_dofs) {
+            if (near_null_space.empty()) return;
+
+            std::vector<Vec> basis;
+            for (auto &mode : near_null_space) {
+                Vec v;
+                check(VecDuplicate(rhs, &v));
+                check(VecCopy(mode->raw_type(), v));
+
+                std::vector<PetscScalar> zeros(removed_dofs.size(), 0.);
+                check(VecSetValues(v, removed_dofs.size(), removed_dofs.data(), zeros.data(), INSERT_VALUES));
+                check(VecAssemblyBegin(v));
+                check(VecAssemblyEnd(v));
+
+                PetscReal norm_before = 0., norm_after = 0.;
+                check(VecNorm(v, NORM_2, &norm_before));
+
+                // Twice, for the orthogonality in floating-point arithmetic
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (auto &b : basis) {
+                        PetscScalar dot = 0.;
+                        check(VecDot(v, b, &dot));
+                        check(VecAXPY(v, -dot, b));
+                    }
+                }
+
+                check(VecNorm(v, NORM_2, &norm_after));
+                if (norm_after > 1e-8 * norm_before) {
+                    check(VecScale(v, 1. / norm_after));
+                    basis.push_back(v);
+                } else {
+                    check(VecDestroy(&v));
+                }
+            }
+
+            MatNullSpace null_space;
+            check(MatNullSpaceCreate(PetscObjectComm(reinterpret_cast<PetscObject>(mat)),
+                                     PETSC_FALSE,
+                                     basis.size(),
+                                     basis.data(),
+                                     &null_space));
+            check(MatSetNearNullSpace(mat, null_space));
+            check(MatNullSpaceDestroy(&null_space));
+
+            for (auto &b : basis) {
+                check(VecDestroy(&b));
+            }
+        }
+
         void build(const PetscMatrix &matrix, const std::vector<PetscInt> &removed_dofs, const int block_size) {
             UTOPIA_TRACE_SCOPE("SkeletonMultigrid::build");
 
@@ -159,6 +211,8 @@ namespace utopia {
             if (block_size > 1) {
                 check(MatSetBlockSize(mat, block_size));
             }
+
+            attach_near_null_space(removed_dofs);
 
             check(PCCreate(PetscObjectComm(reinterpret_cast<PetscObject>(mat)), &pc));
             check(PCSetOptionsPrefix(pc, "skeleton_mg_"));
@@ -204,6 +258,10 @@ namespace utopia {
         if (!impl_->skeleton_only && finest_level != "full") {
             Utopia::Abort("SkeletonMultigrid: finest_level has to be full or skeleton!");
         }
+    }
+
+    void SkeletonMultigrid::set_near_null_space(const std::vector<std::shared_ptr<PetscVector>> &modes) {
+        impl_->near_null_space = modes;
     }
 
     void SkeletonMultigrid::report_iterations(const SizeType iterations) {
