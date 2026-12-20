@@ -65,6 +65,9 @@ namespace utopia {
          *          processes, the exchange of the ghost values and the local product, and the local solve in between.
          *          The waiting is measured with an additional barrier before each product. Also prints the size of the
          *          blocks for each matrix (default false)
+         * shared_exchange: A_IG and A_GG multiply the same vector and need the same ghost values. Exchange them once, and
+         *          compute the products with the own values in the meantime. With false, each product has its own exchange.
+         *          The result is the same (default true)
          */
         void read(Input &in) override;
 

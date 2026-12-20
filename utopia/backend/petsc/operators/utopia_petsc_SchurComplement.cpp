@@ -13,6 +13,7 @@
 
 #include "utopia_SolverType.hpp"
 
+#include <algorithm>
 #include <sstream>
 
 namespace utopia {
@@ -47,19 +48,27 @@ namespace utopia {
         bool verbose{false};
         bool profile{false};
 
-        /// The product with a block of the matrix, with the steps of MatMult for MATMPIAIJ timed one by one
-        class ProfiledProduct {
+        /// Use one exchange of the ghost values of x for the products with A_IG and A_GG
+        bool shared_exchange{true};
+        bool use_shared_exchange{false};
+
+        /// The product with a block of the matrix, split in the steps of MatMult for MATMPIAIJ. With timing, each step
+        /// has its own region and the processes are synchronized before the exchange
+        class SplitProduct {
         public:
             std::string waiting, exchange, local;
+            bool timing{false};
+            const PetscInt *columns{nullptr};      // global indices of the ghost values, not owned
             Mat diag{nullptr}, off_diag{nullptr};  // not owned
             VecScatter scatter{nullptr};
             Vec ghosts{nullptr}, x_local{nullptr}, y_local{nullptr};
 
-            void init(const std::string &name, Mat A) {
+            void init(const std::string &name, Mat A, const bool with_timing) {
                 destroy();
                 waiting = "SchurComplement::apply::" + name + "(waiting)";
                 exchange = "SchurComplement::apply::" + name + "(exchange)";
                 local = "SchurComplement::apply::" + name + "(local product)";
+                timing = with_timing;
 
                 diag = A;
                 PetscInt n_rows = 0, n_cols = 0;
@@ -71,7 +80,6 @@ namespace utopia {
                 PetscObjectBaseTypeCompare(reinterpret_cast<PetscObject>(A), MATMPIAIJ, &is_mpiaij);
                 if (!is_mpiaij) return;
 
-                const PetscInt *columns = nullptr;
                 PetscInt n_ghosts = 0;
                 MatMPIAIJGetSeqAIJ(A, &diag, &off_diag, &columns);
                 MatGetSize(off_diag, nullptr, &n_ghosts);
@@ -86,53 +94,77 @@ namespace utopia {
                 VecDestroy(&x);
             }
 
-            void apply(MPI_Comm comm, const PetscVector &x, PetscVector &y) {
+            SizeType n_ghosts() const {
+                PetscInt n = 0;
+                if (off_diag) MatGetSize(off_diag, nullptr, &n);
+                return n;
+            }
+
+            /// On this process
+            bool same_ghosts(const SplitProduct &other) const {
+                return bool(scatter) == bool(other.scatter) && n_ghosts() == other.n_ghosts() &&
+                       std::equal(columns, columns + n_ghosts(), other.columns);
+            }
+
+            void wait(MPI_Comm comm) const {
+                if (!timing) return;
                 UTOPIA_TRACE_REGION_BEGIN(waiting);
                 MPI_Barrier(comm);
                 UTOPIA_TRACE_REGION_END(waiting);
+            }
 
-                Vec x_raw = x.raw_type(), y_raw = y.raw_type();
+            void begin_exchange(const PetscVector &x) {
+                if (!scatter) return;
+                if (timing) UTOPIA_TRACE_REGION_BEGIN(exchange);
+                VecScatterBegin(scatter, x.raw_type(), ghosts, INSERT_VALUES, SCATTER_FORWARD);
+                if (timing) UTOPIA_TRACE_REGION_END(exchange);
+            }
 
-                if (scatter) {
-                    UTOPIA_TRACE_REGION_BEGIN(exchange);
-                    VecScatterBegin(scatter, x_raw, ghosts, INSERT_VALUES, SCATTER_FORWARD);
-                    UTOPIA_TRACE_REGION_END(exchange);
-                }
+            void end_exchange(const PetscVector &x) {
+                if (!scatter) return;
+                if (timing) UTOPIA_TRACE_REGION_BEGIN(exchange);
+                VecScatterEnd(scatter, x.raw_type(), ghosts, INSERT_VALUES, SCATTER_FORWARD);
+                if (timing) UTOPIA_TRACE_REGION_END(exchange);
+            }
 
-                UTOPIA_TRACE_REGION_BEGIN(local);
-                VecGetLocalVectorRead(x_raw, x_local);
-                VecGetLocalVector(y_raw, y_local);
+            /// y = A_diag * x, needs no ghost values
+            void multiply_own(const PetscVector &x, PetscVector &y) {
+                if (timing) UTOPIA_TRACE_REGION_BEGIN(local);
+                VecGetLocalVectorRead(x.raw_type(), x_local);
+                VecGetLocalVector(y.raw_type(), y_local);
                 MatMult(diag, x_local, y_local);
-                VecRestoreLocalVectorRead(x_raw, x_local);
-                UTOPIA_TRACE_REGION_END(local);
+                VecRestoreLocalVectorRead(x.raw_type(), x_local);
+                VecRestoreLocalVector(y.raw_type(), y_local);
+                if (timing) UTOPIA_TRACE_REGION_END(local);
+            }
 
-                if (scatter) {
-                    UTOPIA_TRACE_REGION_BEGIN(exchange);
-                    VecScatterEnd(scatter, x_raw, ghosts, INSERT_VALUES, SCATTER_FORWARD);
-                    UTOPIA_TRACE_REGION_END(exchange);
-                }
+            /// y += A_off_diag * values
+            void add_ghosts(Vec values, PetscVector &y) {
+                if (!off_diag) return;
+                if (timing) UTOPIA_TRACE_REGION_BEGIN(local);
+                VecGetLocalVector(y.raw_type(), y_local);
+                MatMultAdd(off_diag, values, y_local, y_local);
+                VecRestoreLocalVector(y.raw_type(), y_local);
+                if (timing) UTOPIA_TRACE_REGION_END(local);
+            }
 
-                UTOPIA_TRACE_REGION_BEGIN(local);
-                if (off_diag) MatMultAdd(off_diag, ghosts, y_local, y_local);
-                VecRestoreLocalVector(y_raw, y_local);
-                UTOPIA_TRACE_REGION_END(local);
+            void apply(MPI_Comm comm, const PetscVector &x, PetscVector &y) {
+                wait(comm);
+                begin_exchange(x);
+                multiply_own(x, y);
+                end_exchange(x);
+                add_ghosts(ghosts, y);
             }
 
             /// Entries of the local rows, and ghost values received
-            void count(Scalar &nnz, Scalar &n_ghosts) const {
+            void count(Scalar &nnz, Scalar &n_ghost_values) const {
                 nnz = 0;
-                n_ghosts = 0;
+                n_ghost_values = n_ghosts();
                 for (Mat m : {diag, off_diag}) {
                     if (!m) continue;
                     MatInfo info;
                     MatGetInfo(m, MAT_LOCAL, &info);
                     nnz += info.nz_used;
-                }
-
-                if (off_diag) {
-                    PetscInt n = 0;
-                    MatGetSize(off_diag, nullptr, &n);
-                    n_ghosts = n;
                 }
             }
 
@@ -142,21 +174,38 @@ namespace utopia {
                 if (x_local) VecDestroy(&x_local);
                 if (y_local) VecDestroy(&y_local);
                 diag = off_diag = nullptr;
+                columns = nullptr;
             }
 
-            ProfiledProduct() = default;
-            ProfiledProduct(const ProfiledProduct &) = delete;
-            ProfiledProduct &operator=(const ProfiledProduct &) = delete;
-            ~ProfiledProduct() { destroy(); }
+            SplitProduct() = default;
+            SplitProduct(const SplitProduct &) = delete;
+            SplitProduct &operator=(const SplitProduct &) = delete;
+            ~SplitProduct() { destroy(); }
         };
 
-        ProfiledProduct product_IG, product_GG, product_GI;
+        SplitProduct product_IG, product_GG, product_GI;
 
-        void init_profile() {
-            product_IG.init("A_IG", A_IG.raw_type());
-            product_GG.init("A_GG", A_GG.raw_type());
-            product_GI.init("A_GI", A_GI.raw_type());
+        /// A_IG and A_GG have the same columns. Hence, they need the same ghost values if PETSc keeps the columns
+        /// without entries, which is checked here
+        void init_products() {
+            use_shared_exchange = false;
+            if (!shared_exchange && !profile) return;
 
+            product_IG.init("A_IG", A_IG.raw_type(), profile);
+            product_GG.init("A_GG", A_GG.raw_type(), profile);
+            product_GI.init("A_GI", A_GI.raw_type(), profile);
+
+            use_shared_exchange = shared_exchange && comm.conjunction(product_IG.same_ghosts(product_GG));
+            if (verbose) {
+                comm.root_print(
+                    std::string("SchurComplement shared exchange: ") + (use_shared_exchange ? "yes" : "no") + "\n",
+                    utopia::out().stream());
+            }
+
+            if (profile) describe_products();
+        }
+
+        void describe_products() {
             auto print = [this](const std::string &name, const Scalar rows, const Scalar nnz, const Scalar n_ghosts) {
                 std::stringstream ss;
                 ss << "SchurComplement " << name << ", per process: rows mean " << comm.sum(rows) / comm.size()
@@ -450,6 +499,7 @@ namespace utopia {
         in.get("max_block_size", impl_->max_block_size);
         in.get("verbose", impl_->verbose);
         in.get("profile", impl_->profile);
+        in.get("shared_exchange", impl_->shared_exchange);
     }
 
     SchurComplement<PetscMatrix>::SchurComplement() : impl_(utopia::make_unique<Impl>()) {}
@@ -500,7 +550,7 @@ namespace utopia {
 
         if (!impl_->create_matrix_blocks(matrix) || !impl_->create_A_II_inverse()) return false;
         impl_->init_work_vectors();
-        if (impl_->profile) impl_->init_profile();
+        impl_->init_products();
         return true;
     }
 
@@ -675,10 +725,26 @@ namespace utopia {
 
     bool SchurComplement<PetscMatrix>::apply(const PetscVector &x, PetscVector &y) const {
         const bool profile = impl_->profile;
+        const bool shared = impl_->use_shared_exchange;
         MPI_Comm raw_comm = impl_->comm.raw_comm();
+        auto &IG = impl_->product_IG;
+        auto &GG = impl_->product_GG;
+        auto &GI = impl_->product_GI;
 
-        if (profile) {
-            impl_->product_IG.apply(raw_comm, x, impl_->temp_I);
+        if ((shared || profile) && (empty(y) || y.size() != impl_->A_GG.rows())) {
+            y.zeros(row_layout(impl_->A_GG));
+        }
+
+        if (shared) {
+            // The products with the own values hide the exchange
+            IG.wait(raw_comm);
+            IG.begin_exchange(x);
+            IG.multiply_own(x, impl_->temp_I);
+            GG.multiply_own(x, y);
+            IG.end_exchange(x);
+            IG.add_ghosts(IG.ghosts, impl_->temp_I);
+        } else if (profile) {
+            IG.apply(raw_comm, x, impl_->temp_I);
         } else {
             impl_->temp_I = impl_->A_IG * x;
         }
@@ -698,10 +764,16 @@ namespace utopia {
         impl_->temp_I.restore_local_vector(impl_->temp_I_local);
         impl_->x_I.restore_local_vector(impl_->x_I_local);
 
-        if (profile) {
-            if (empty(y) || y.size() != impl_->A_GG.rows()) y.zeros(row_layout(impl_->A_GG));
-            impl_->product_GG.apply(raw_comm, x, y);
-            impl_->product_GI.apply(raw_comm, impl_->x_I, impl_->x_G);
+        if (shared) {
+            GI.wait(raw_comm);
+            GI.begin_exchange(impl_->x_I);
+            GG.add_ghosts(IG.ghosts, y);
+            GI.multiply_own(impl_->x_I, impl_->x_G);
+            GI.end_exchange(impl_->x_I);
+            GI.add_ghosts(GI.ghosts, impl_->x_G);
+        } else if (profile) {
+            GG.apply(raw_comm, x, y);
+            GI.apply(raw_comm, impl_->x_I, impl_->x_G);
         } else {
             y = impl_->A_GG * x;
             impl_->x_G = impl_->A_GI * impl_->x_I;

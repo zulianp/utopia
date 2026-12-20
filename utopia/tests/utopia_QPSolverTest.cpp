@@ -1254,13 +1254,18 @@ namespace utopia {
             Vector b_scaled = 3. * b;
 
             Vector reference;
-            for (bool profile : {false, true}) {
+            // The first run has separate exchanges for A_IG and A_GG
+            for (int variant = 0; variant < 4; ++variant) {
+                const bool profile = variant % 2;
+                const bool shared_exchange = variant / 2;
                 auto inner_solver = std::make_shared<MPRGP<Matrix, Vector>>();
                 BDDQPSolver<Matrix, Vector> solver(inner_solver);
                 auto params = param_list(param("infinity", 100.),
                                          param("one_sided_interface", true),
                                          param("use_preconditioner", true),
-                                         param("schur_complement", param_list(param("profile", profile))),
+                                         param("schur_complement",
+                                               param_list(param("profile", profile),
+                                                          param("shared_exchange", shared_exchange))),
                                          param("inner_solver",
                                                param_list(param("atol", 1e-11),
                                                           param("rtol", 1e-30),
@@ -1273,11 +1278,11 @@ namespace utopia {
                 utopia_test_assert(solver.solve(A, b, x));
                 check_optimality(A, b, upper_bound, x, 1e-9);
 
-                if (profile) {
-                    reference -= x;
-                    utopia_test_assert(Scalar(norm_infty(reference)) < 1e-9);
-                } else {
+                if (variant == 0) {
                     reference = x;
+                } else {
+                    Vector difference = reference - x;
+                    utopia_test_assert(Scalar(norm_infty(difference)) < 1e-9);
                 }
 
                 x.set(0.);
