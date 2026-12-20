@@ -88,6 +88,10 @@ namespace utopia {
 
         void Contact::inverse_transform(const Vector &in, Vector &out) { impl_->contact.inverse_transform(in, out); }
 
+        void Contact::transform_displacement(const Vector &in, Vector &out) {
+            impl_->contact.transform_displacement(in, out);
+        }
+
         std::shared_ptr<Contact::Matrix> Contact::orthogonal_transformation() {
             return impl_->contact.orthogonal_transformation();
         }

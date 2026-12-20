@@ -6,9 +6,14 @@
 #include "utopia_DeviceView.hpp"
 
 #include "utopia_Instance.hpp"
+#include "utopia_Tracer.hpp"
+#include "utopia_petsc_BlockInverseSolver.hpp"
+#include "utopia_petsc_CholmodSolver.hpp"
 #include "utopia_petsc_Factorization.hpp"
 
 #include "utopia_SolverType.hpp"
+
+#include <sstream>
 
 namespace utopia {
 
@@ -31,6 +36,151 @@ namespace utopia {
 
         std::string solver_package;
         std::string type;
+
+        // For CHOLMOD (double, single) and block_inverse (double, single, half)
+        std::string precision{"double"};
+        // Only for CHOLMOD
+        std::string factorization{"auto"};
+        // Only for block_inverse
+        PetscInt max_block_size{2000};
+
+        bool verbose{false};
+        bool profile{false};
+
+        /// The product with a block of the matrix, with the steps of MatMult for MATMPIAIJ timed one by one
+        class ProfiledProduct {
+        public:
+            std::string waiting, exchange, local;
+            Mat diag{nullptr}, off_diag{nullptr};  // not owned
+            VecScatter scatter{nullptr};
+            Vec ghosts{nullptr}, x_local{nullptr}, y_local{nullptr};
+
+            void init(const std::string &name, Mat A) {
+                destroy();
+                waiting = "SchurComplement::apply::" + name + "(waiting)";
+                exchange = "SchurComplement::apply::" + name + "(exchange)";
+                local = "SchurComplement::apply::" + name + "(local product)";
+
+                diag = A;
+                PetscInt n_rows = 0, n_cols = 0;
+                MatGetLocalSize(A, &n_rows, &n_cols);
+                VecCreateSeq(PETSC_COMM_SELF, n_cols, &x_local);
+                VecCreateSeq(PETSC_COMM_SELF, n_rows, &y_local);
+
+                PetscBool is_mpiaij = PETSC_FALSE;
+                PetscObjectBaseTypeCompare(reinterpret_cast<PetscObject>(A), MATMPIAIJ, &is_mpiaij);
+                if (!is_mpiaij) return;
+
+                const PetscInt *columns = nullptr;
+                PetscInt n_ghosts = 0;
+                MatMPIAIJGetSeqAIJ(A, &diag, &off_diag, &columns);
+                MatGetSize(off_diag, nullptr, &n_ghosts);
+
+                Vec x = nullptr;
+                IS is_ghosts = nullptr;
+                MatCreateVecs(A, &x, nullptr);
+                VecCreateSeq(PETSC_COMM_SELF, n_ghosts, &ghosts);
+                ISCreateGeneral(PETSC_COMM_SELF, n_ghosts, columns, PETSC_COPY_VALUES, &is_ghosts);
+                VecScatterCreate(x, is_ghosts, ghosts, nullptr, &scatter);
+                ISDestroy(&is_ghosts);
+                VecDestroy(&x);
+            }
+
+            void apply(MPI_Comm comm, const PetscVector &x, PetscVector &y) {
+                UTOPIA_TRACE_REGION_BEGIN(waiting);
+                MPI_Barrier(comm);
+                UTOPIA_TRACE_REGION_END(waiting);
+
+                Vec x_raw = x.raw_type(), y_raw = y.raw_type();
+
+                if (scatter) {
+                    UTOPIA_TRACE_REGION_BEGIN(exchange);
+                    VecScatterBegin(scatter, x_raw, ghosts, INSERT_VALUES, SCATTER_FORWARD);
+                    UTOPIA_TRACE_REGION_END(exchange);
+                }
+
+                UTOPIA_TRACE_REGION_BEGIN(local);
+                VecGetLocalVectorRead(x_raw, x_local);
+                VecGetLocalVector(y_raw, y_local);
+                MatMult(diag, x_local, y_local);
+                VecRestoreLocalVectorRead(x_raw, x_local);
+                UTOPIA_TRACE_REGION_END(local);
+
+                if (scatter) {
+                    UTOPIA_TRACE_REGION_BEGIN(exchange);
+                    VecScatterEnd(scatter, x_raw, ghosts, INSERT_VALUES, SCATTER_FORWARD);
+                    UTOPIA_TRACE_REGION_END(exchange);
+                }
+
+                UTOPIA_TRACE_REGION_BEGIN(local);
+                if (off_diag) MatMultAdd(off_diag, ghosts, y_local, y_local);
+                VecRestoreLocalVector(y_raw, y_local);
+                UTOPIA_TRACE_REGION_END(local);
+            }
+
+            /// Entries of the local rows, and ghost values received
+            void count(Scalar &nnz, Scalar &n_ghosts) const {
+                nnz = 0;
+                n_ghosts = 0;
+                for (Mat m : {diag, off_diag}) {
+                    if (!m) continue;
+                    MatInfo info;
+                    MatGetInfo(m, MAT_LOCAL, &info);
+                    nnz += info.nz_used;
+                }
+
+                if (off_diag) {
+                    PetscInt n = 0;
+                    MatGetSize(off_diag, nullptr, &n);
+                    n_ghosts = n;
+                }
+            }
+
+            void destroy() {
+                if (scatter) VecScatterDestroy(&scatter);
+                if (ghosts) VecDestroy(&ghosts);
+                if (x_local) VecDestroy(&x_local);
+                if (y_local) VecDestroy(&y_local);
+                diag = off_diag = nullptr;
+            }
+
+            ProfiledProduct() = default;
+            ProfiledProduct(const ProfiledProduct &) = delete;
+            ProfiledProduct &operator=(const ProfiledProduct &) = delete;
+            ~ProfiledProduct() { destroy(); }
+        };
+
+        ProfiledProduct product_IG, product_GG, product_GI;
+
+        void init_profile() {
+            product_IG.init("A_IG", A_IG.raw_type());
+            product_GG.init("A_GG", A_GG.raw_type());
+            product_GI.init("A_GI", A_GI.raw_type());
+
+            auto print = [this](const std::string &name, const Scalar rows, const Scalar nnz, const Scalar n_ghosts) {
+                std::stringstream ss;
+                ss << "SchurComplement " << name << ", per process: rows mean " << comm.sum(rows) / comm.size()
+                   << ", max " << comm.max(rows) << "; entries mean " << comm.sum(nnz) / comm.size() << ", max "
+                   << comm.max(nnz) << "; ghost values mean " << comm.sum(n_ghosts) / comm.size() << ", max "
+                   << comm.max(n_ghosts) << "\n";
+                comm.root_print(ss.str(), utopia::out().stream());
+            };
+
+            Scalar nnz = 0, n_ghosts = 0;
+            product_IG.count(nnz, n_ghosts);
+            print("A_IG", A_IG.local_rows(), nnz, n_ghosts);
+            product_GG.count(nnz, n_ghosts);
+            print("A_GG", A_GG.local_rows(), nnz, n_ghosts);
+            product_GI.count(nnz, n_ghosts);
+            print("A_GI", A_GI.local_rows(), nnz, n_ghosts);
+        }
+
+        /// Once for each matrix, so that apply does not have to compare layouts, which requires a global reduction
+        void init_work_vectors() {
+            temp_I.zeros(row_layout(A_IG));
+            x_I.zeros(row_layout(A_IG));
+            x_G.zeros(row_layout(A_GI));
+        }
 
         Impl() : solver_package(Factorization_t::default_package()), type("cholesky") {}
 
@@ -60,6 +210,10 @@ namespace utopia {
             if (is_dof) ISDestroy(&is_dof);
             A_II_inv = nullptr;
 
+            product_IG.destroy();
+            product_GG.destroy();
+            product_GI.destroy();
+
             destroy_matrices();
         }
 
@@ -71,14 +225,74 @@ namespace utopia {
 
         bool create_A_II_inverse() {
             UTOPIA_TRACE_REGION_BEGIN("SchurComplement::initialize::decomposition");
+            const bool use_block_inverse = solver_package == "block_inverse";
+            const bool use_cholmod =
+                solver_package == MATSOLVERCHOLMOD && type == PCCHOLESKY && CholmodSolver::is_available();
+
+            if (!use_cholmod && !use_block_inverse && precision != "double") {
+                Utopia::Abort("SchurComplement: precision " + precision +
+                              " requires cholesky with cholmod or block_inverse!");
+            }
+
+            std::shared_ptr<CholmodSolver> cholmod;
+            std::shared_ptr<BlockInverseSolver> block_inverse;
+
             if (!A_II_inv) {
-                A_II_inv = std::make_shared<Factorization_t>(solver_package, type);
+                if (use_block_inverse) {
+                    block_inverse = std::make_shared<BlockInverseSolver>();
+                    block_inverse->set_precision(precision);
+                    block_inverse->set_max_block_size(max_block_size);
+                    A_II_inv = block_inverse;
+                } else if (use_cholmod) {
+                    cholmod = std::make_shared<CholmodSolver>();
+                    cholmod->set_precision(precision);
+                    cholmod->set_factorization(factorization);
+                    A_II_inv = cholmod;
+                } else {
+                    A_II_inv = std::make_shared<Factorization_t>(solver_package, type);
+                }
             }
 
             assert(A_II.comm().size() == 1);
+
+            if (type == PCCHOLESKY || use_block_inverse) {
+                // A_II is a principal block of a symmetric positive definite matrix
+                MatSetOption(A_II.raw_type(), MAT_SPD, PETSC_TRUE);
+            }
+
             A_II_inv->update(make_ref(A_II));
+
+            if (verbose) {
+                describe_local_problems(cholmod.get(), block_inverse.get());
+            }
+
             UTOPIA_TRACE_REGION_END("SchurComplement::initialize::decomposition");
             return true;
+        }
+
+        /// The slowest process determines the time of the local solves, hence the maximum matters
+        void describe_local_problems(const CholmodSolver *cholmod, const BlockInverseSolver *block_inverse) const {
+            const Scalar n = A_II.rows();
+            std::stringstream ss;
+            ss << "Eliminated dofs per process: mean " << comm.sum(n) / comm.size() << ", max " << comm.max(n) << "\n";
+
+            if (cholmod) {
+                const Scalar nnz = cholmod->factor_nnz();
+                ss << "Factor entries per process (" << precision << "): mean " << comm.sum(nnz) / comm.size()
+                   << ", max " << comm.max(nnz) << ", supernodal on " << comm.sum(SizeType(cholmod->is_supernodal()))
+                   << " of " << comm.size() << " processes\n";
+            }
+
+            if (block_inverse) {
+                const Scalar n_blocks = block_inverse->n_blocks();
+                const Scalar max_block = block_inverse->max_block();
+                const Scalar mb = block_inverse->stored_bytes() / (1024. * 1024.);
+                ss << "Block inverses per process (" << precision << "): blocks mean "
+                   << comm.sum(n_blocks) / comm.size() << ", largest block " << comm.max(max_block)
+                   << " rows, memory mean " << comm.sum(mb) / comm.size() << " MB, max " << comm.max(mb) << " MB\n";
+            }
+
+            comm.root_print(ss.str(), utopia::out().stream());
         }
 
         bool create_index_sets(const PetscMatrix &matrix, const IndexArray &eliminated_dofs) {
@@ -86,7 +300,7 @@ namespace utopia {
 
             PetscErrorCode err = ISCreateGeneral(matrix.comm().raw_comm(),
                                                  eliminated_dofs.size(),
-                                                 &eliminated_dofs[0],
+                                                 eliminated_dofs.data(),
                                                  PETSC_USE_POINTER,
                                                  &this->is_eliminated);
             if (err != 0) {
@@ -103,7 +317,7 @@ namespace utopia {
             size_t n_free = rr.extent() - eliminated_dofs.size();
 
             PetscInt *free_dofs = nullptr;
-            PetscMalloc1(n_free * sizeof(PetscInt), &free_dofs);
+            PetscMalloc1(n_free, &free_dofs);
 
             PetscInt n = matrix.local_rows();
             PetscInt offset = 0;
@@ -231,6 +445,11 @@ namespace utopia {
     void SchurComplement<PetscMatrix>::read(Input &in) {
         in.get("solver_package", impl_->solver_package);
         in.get("type", impl_->type);
+        in.get("precision", impl_->precision);
+        in.get("factorization", impl_->factorization);
+        in.get("max_block_size", impl_->max_block_size);
+        in.get("verbose", impl_->verbose);
+        in.get("profile", impl_->profile);
     }
 
     SchurComplement<PetscMatrix>::SchurComplement() : impl_(utopia::make_unique<Impl>()) {}
@@ -241,11 +460,7 @@ namespace utopia {
                                                             PetscVector &out_restricted) {
         UTOPIA_TRACE_REGION_BEGIN("SchurComplement::apply_righthand_side");
 
-        if (empty(impl_->temp_I) || !layout(impl_->temp_I).same(row_layout(impl_->A_II))) {
-            impl_->temp_I.zeros(row_layout(impl_->A_IG));
-        } else {
-            impl_->temp_I.set(0.0);
-        }
+        impl_->temp_I.set(0.0);
 
         impl_->create_vector_blocks(rhs, out_eliminated, impl_->x_G);
 
@@ -283,7 +498,10 @@ namespace utopia {
             return false;
         }
 
-        return impl_->create_matrix_blocks(matrix) && impl_->create_A_II_inverse();
+        if (!impl_->create_matrix_blocks(matrix) || !impl_->create_A_II_inverse()) return false;
+        impl_->init_work_vectors();
+        if (impl_->profile) impl_->init_profile();
+        return true;
     }
 
     void SchurComplement<PetscMatrix>::set_solver(
@@ -291,15 +509,181 @@ namespace utopia {
         impl_->A_II_inv = solver;
     }
 
-    bool SchurComplement<PetscMatrix>::apply(const PetscVector &x, PetscVector &y) const {
-        impl_->x_G = x;
-        impl_->temp_I = impl_->A_IG * impl_->x_G;
+    bool SchurComplement<PetscMatrix>::galerkin(const PetscMatrix &Z, PetscMatrix &coarse, PetscMatrix *S_Z) const {
+        UTOPIA_TRACE_SCOPE("SchurComplement::galerkin");
+        return products(Z, &coarse, S_Z);
+    }
 
-        if (empty(impl_->x_I) || !layout(impl_->x_I).same(layout(impl_->temp_I))) {
-            impl_->x_I.zeros(layout(impl_->temp_I));
-        } else {
-            impl_->x_I.set(0.0);
+    bool SchurComplement<PetscMatrix>::multiply(const PetscMatrix &Z, PetscMatrix &S_Z) const {
+        UTOPIA_TRACE_SCOPE("SchurComplement::multiply");
+        return products(Z, nullptr, &S_Z);
+    }
+
+    bool SchurComplement<PetscMatrix>::products(const PetscMatrix &Z, PetscMatrix *coarse, PetscMatrix *S_Z) const {
+
+        Mat z = Z.raw_type();
+        MPI_Comm comm = PetscObjectComm(reinterpret_cast<PetscObject>(z));
+
+        // W = A_IG Z
+        Mat w = nullptr;
+        if (MatMatMult(impl_->A_IG.raw_type(), z, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &w) != PETSC_SUCCESS) {
+            return false;
         }
+
+        PetscInt n_interior = 0, n_columns_local = 0, n_columns = 0, row_begin = 0, column_begin = 0,
+                 column_end = 0;
+        MatGetLocalSize(w, &n_interior, &n_columns_local);
+        MatGetSize(w, nullptr, &n_columns);
+        MatGetOwnershipRange(w, &row_begin, nullptr);
+        MatGetOwnershipRangeColumn(z, &column_begin, &column_end);
+
+        // X = inv(A_II) W, one solve for each column of W that is nonzero on the interior of this process.
+        // A_II is block diagonal, hence the solution is zero outside the blocks touched by the column.
+        std::vector<std::vector<std::pair<PetscInt, PetscScalar>>> x_rows(n_interior);
+
+        if (n_interior > 0) {
+            // Local rows with global column indices
+            Mat w_local = nullptr, w_columns = nullptr;
+            PetscBool is_mpiaij = PETSC_FALSE;
+            PetscObjectBaseTypeCompare(reinterpret_cast<PetscObject>(w), MATMPIAIJ, &is_mpiaij);
+            if (is_mpiaij) {
+                MatMPIAIJGetLocalMat(w, MAT_INITIAL_MATRIX, &w_local);
+            } else {
+                PetscObjectReference(reinterpret_cast<PetscObject>(w));
+                w_local = w;
+            }
+
+            MatTranspose(w_local, MAT_INITIAL_MATRIX, &w_columns);
+
+            PetscInt n = 0;
+            const PetscInt *ia = nullptr, *ja = nullptr;
+            PetscBool done = PETSC_FALSE;
+            const PetscScalar *values = nullptr;
+            MatGetRowIJ(w_columns, 0, PETSC_FALSE, PETSC_FALSE, &n, &ia, &ja, &done);
+            MatSeqAIJGetArrayRead(w_columns, &values);
+
+            PetscVector rhs, sol;
+            rhs.zeros(serial_layout(n_interior));
+            sol.zeros(serial_layout(n_interior));
+
+            for (PetscInt c = 0; c < n && done; ++c) {
+                if (ia[c + 1] == ia[c]) continue;
+
+                PetscScalar *rhs_array = nullptr;
+                VecGetArray(rhs.raw_type(), &rhs_array);
+                for (PetscInt k = ia[c]; k < ia[c + 1]; ++k) rhs_array[ja[k]] = values[k];
+                VecRestoreArray(rhs.raw_type(), &rhs_array);
+
+                sol.set(0.);
+                impl_->A_II_inv->apply(rhs, sol);
+
+                const PetscScalar *sol_array = nullptr;
+                VecGetArrayRead(sol.raw_type(), &sol_array);
+                for (PetscInt i = 0; i < n_interior; ++i) {
+                    if (sol_array[i] != 0.) x_rows[i].emplace_back(c, sol_array[i]);
+                }
+                VecRestoreArrayRead(sol.raw_type(), &sol_array);
+
+                VecGetArray(rhs.raw_type(), &rhs_array);
+                for (PetscInt k = ia[c]; k < ia[c + 1]; ++k) rhs_array[ja[k]] = 0.;
+                VecRestoreArray(rhs.raw_type(), &rhs_array);
+            }
+
+            MatSeqAIJRestoreArrayRead(w_columns, &values);
+            MatRestoreRowIJ(w_columns, 0, PETSC_FALSE, PETSC_FALSE, &n, &ia, &ja, &done);
+            MatDestroy(&w_columns);
+            MatDestroy(&w_local);
+        }
+
+        std::vector<PetscInt> d_nnz(n_interior, 0), o_nnz(n_interior, 0);
+        for (PetscInt i = 0; i < n_interior; ++i) {
+            for (auto &e : x_rows[i]) {
+                if (e.first >= column_begin && e.first < column_end) {
+                    ++d_nnz[i];
+                } else {
+                    ++o_nnz[i];
+                }
+            }
+        }
+
+        Mat x = nullptr;
+        MatCreate(comm, &x);
+        MatSetSizes(x, n_interior, n_columns_local, PETSC_DETERMINE, n_columns);
+        MatSetType(x, MATAIJ);
+        MatSeqAIJSetPreallocation(x, 0, d_nnz.data());
+        MatMPIAIJSetPreallocation(x, 0, d_nnz.data(), 0, o_nnz.data());
+
+        std::vector<PetscInt> cols;
+        std::vector<PetscScalar> vals;
+        for (PetscInt i = 0; i < n_interior; ++i) {
+            cols.clear();
+            vals.clear();
+            for (auto &e : x_rows[i]) {
+                cols.push_back(e.first);
+                vals.push_back(e.second);
+            }
+
+            const PetscInt row = row_begin + i;
+            MatSetValues(x, 1, &row, PetscInt(cols.size()), cols.data(), vals.data(), INSERT_VALUES);
+        }
+
+        MatAssemblyBegin(x, MAT_FINAL_ASSEMBLY);
+        MatAssemblyEnd(x, MAT_FINAL_ASSEMBLY);
+
+        bool ok = true;
+        Mat product = nullptr, correction = nullptr;
+
+        if (S_Z) {
+            // S Z = A_GG Z - A_GI X, then Z^T (S Z)
+            Mat s_z = nullptr;
+            ok = MatMatMult(impl_->A_GG.raw_type(), z, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &s_z) == PETSC_SUCCESS &&
+                 MatMatMult(impl_->A_GI.raw_type(), x, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &correction) ==
+                     PETSC_SUCCESS;
+
+            if (ok) {
+                MatAXPY(s_z, -1., correction, DIFFERENT_NONZERO_PATTERN);
+                if (coarse) {
+                    ok = MatTransposeMatMult(z, s_z, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &product) == PETSC_SUCCESS;
+                }
+            }
+
+            if (ok) {
+                S_Z->destroy();
+                S_Z->own(s_z);
+            } else {
+                MatDestroy(&s_z);
+            }
+        } else {
+            // Z^T A_GG Z - W^T X, since A_GI = A_IG^T on the dofs without boundary conditions
+            ok = MatPtAP(impl_->A_GG.raw_type(), z, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &product) == PETSC_SUCCESS &&
+                 MatTransposeMatMult(w, x, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &correction) == PETSC_SUCCESS;
+            if (ok) MatAXPY(product, -1., correction, DIFFERENT_NONZERO_PATTERN);
+        }
+
+        if (ok && coarse) {
+            coarse->destroy();
+            coarse->own(product);
+        } else if (product) {
+            MatDestroy(&product);
+        }
+
+        MatDestroy(&correction);
+        MatDestroy(&x);
+        MatDestroy(&w);
+        return ok;
+    }
+
+    bool SchurComplement<PetscMatrix>::apply(const PetscVector &x, PetscVector &y) const {
+        const bool profile = impl_->profile;
+        MPI_Comm raw_comm = impl_->comm.raw_comm();
+
+        if (profile) {
+            impl_->product_IG.apply(raw_comm, x, impl_->temp_I);
+        } else {
+            impl_->temp_I = impl_->A_IG * x;
+        }
+
+        impl_->x_I.set(0.0);
 
         impl_->temp_I.create_local_vector(impl_->temp_I_local);
         impl_->x_I.create_local_vector(impl_->x_I_local);
@@ -314,8 +698,15 @@ namespace utopia {
         impl_->temp_I.restore_local_vector(impl_->temp_I_local);
         impl_->x_I.restore_local_vector(impl_->x_I_local);
 
-        y = impl_->A_GG * impl_->x_G;
-        impl_->x_G = impl_->A_GI * impl_->x_I;
+        if (profile) {
+            if (empty(y) || y.size() != impl_->A_GG.rows()) y.zeros(row_layout(impl_->A_GG));
+            impl_->product_GG.apply(raw_comm, x, y);
+            impl_->product_GI.apply(raw_comm, impl_->x_I, impl_->x_G);
+        } else {
+            y = impl_->A_GG * x;
+            impl_->x_G = impl_->A_GI * impl_->x_I;
+        }
+
         y -= impl_->x_G;
         return true;
     }

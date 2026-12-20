@@ -217,6 +217,25 @@ if(UTOPIA_ENABLE_PETSC)
     endif()
 
     set(UTOPIA_PETSC_DIR ${PETSC_DIR})
+
+    # CHOLMOD is used directly for the factorization in single precision. Only the one of the petsc installation is
+    # considered, since petsc might be linked to it.
+    find_path(
+      UTOPIA_CHOLMOD_INCLUDES cholmod.h
+      PATHS ${PETSC_DIR}/include ${PETSC_DIR}/${PETSC_ARCH}/include
+      PATH_SUFFIXES suitesparse
+      NO_DEFAULT_PATH)
+    find_library(
+      UTOPIA_CHOLMOD_LIBRARY cholmod
+      PATHS ${PETSC_DIR}/lib ${PETSC_DIR}/${PETSC_ARCH}/lib
+      NO_DEFAULT_PATH)
+    mark_as_advanced(UTOPIA_CHOLMOD_INCLUDES UTOPIA_CHOLMOD_LIBRARY)
+
+    if(UTOPIA_CHOLMOD_INCLUDES AND UTOPIA_CHOLMOD_LIBRARY)
+      set(UTOPIA_ENABLE_CHOLMOD ON)
+      list(APPEND UTOPIA_BUILD_INCLUDES ${UTOPIA_CHOLMOD_INCLUDES})
+      list(APPEND UTOPIA_DEP_LIBRARIES ${UTOPIA_CHOLMOD_LIBRARY})
+    endif()
     set(UTOPIA_PETSC_VERSION ${PETSC_VERSION})
 
   else()

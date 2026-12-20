@@ -39,6 +39,7 @@ namespace utopia {
         void verbose(const bool &verbose_in) override;
 
         void set_selection(const std::shared_ptr<Vector> &selection) override;
+        void set_near_null_space(const std::vector<std::shared_ptr<Vector>> &modes) override;
 
         static QPSolverRegistry &registry();
 

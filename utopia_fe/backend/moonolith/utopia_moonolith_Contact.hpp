@@ -35,6 +35,7 @@ namespace utopia {
             void transform(const Matrix &in, Matrix &out) override;
             void transform(const Vector &in, Vector &out) override;
             void inverse_transform(const Vector &in, Vector &out) override;
+            void transform_displacement(const Vector &in, Vector &out) override;
 
             const Vector &gap() const override;
             const Vector &is_contact() const override;

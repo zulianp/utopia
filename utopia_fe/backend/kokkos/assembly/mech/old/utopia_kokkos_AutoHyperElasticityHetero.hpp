@@ -5,8 +5,11 @@
 #include "utopia_kokkos_FEAssembler.hpp"
 #include "utopia_kokkos_Gradient.hpp"
 
+#include "utopia_Instance.hpp"
 #include "utopia_StressStrainParameters.hpp"
 #include "utopia_Views.hpp"
+
+#include <string>
 
 namespace utopia {
     namespace kokkos {
@@ -28,7 +31,8 @@ namespace utopia {
             public:
                 using MaterialParams = typename Material::Params;
 
-                static const int MAX_SUBDOMAINS = 10;
+                // The parameters are copied by value into the kernels, hence a fixed size
+                static const int MAX_SUBDOMAINS = 64;
                 MaterialParams default_params;
 
                 int n_params{0};
@@ -54,7 +58,10 @@ namespace utopia {
                             MaterialParams p;
                             p.read(node);
 
-                            assert(n_params < MAX_SUBDOMAINS);
+                            if (n_params >= MAX_SUBDOMAINS) {
+                                Utopia::Abort("AutoHyperElasticityHetero: at most " + std::to_string(MAX_SUBDOMAINS) +
+                                              " blocks with their own material parameters");
+                            }
                             blocks[n_params] = block;
                             params[n_params] = p;
                             n_params++;

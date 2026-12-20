@@ -156,6 +156,10 @@ namespace utopia {
 
         void set(const T &val) override { std::fill(std::begin(entries_), std::end(entries_), val); }
 
+        // Used by the device views. There are no concurrent updates in this backend.
+        inline void c_set(const SizeType &i, const T &value) { set(i, value); }
+        inline void c_add(const SizeType &i, const T &value) { add(i, value); }
+
         inline void add(const SizeType &i, const T &value) override {
             assert(i < size());
 

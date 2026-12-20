@@ -624,6 +624,21 @@ namespace utopia {
             out = (*impl_->complete_transformation) * in;
         }
 
+        /**
+         * The transformation is T = (I + N) O, where O is orthogonal and N couples the slave dofs to the master dofs.
+         * Since N N = 0, the inverse is O^T (I - N) = O^T (2 I - T O^T).
+         */
+        void Contact::transform_displacement(const Vector &in, Vector &out) {
+            assert(impl_);
+            const auto &T = (*impl_->complete_transformation);
+            const auto &O = (*impl_->orthogonal_transformation);
+
+            Vector O_t_in = transpose(O) * in;
+            Vector coupled = T * O_t_in;
+            coupled = 2. * in - coupled;
+            out = transpose(O) * coupled;
+        }
+
         void Contact::transform(const Matrix &in, Matrix &out) {
             assert(impl_);
 
