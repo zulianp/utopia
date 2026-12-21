@@ -159,7 +159,10 @@ namespace utopia {
         auto &bulk_data = mesh.bulk_data();
         const BucketVector_t &elem_buckets = utopia::stk::local_elements(bulk_data);
 
-        CreateFEFromBuckets<Scalar>::apply(bulk_data, elem_buckets, fe, degree);
+        if (!CreateFEFromBuckets<Scalar>::apply(bulk_data, elem_buckets, fe, degree)) {
+            // Material selection still needs the spatial dimension on ranks without owned elements.
+            fe.cell_nodes = StkViewDevice_t<Scalar>("cell_points", 0, 0, bulk_data.mesh_meta_data().spatial_dimension());
+        }
     }
 
     // Explicit instantation
@@ -601,6 +604,11 @@ namespace utopia {
         auto &bulk_data = space.mesh().bulk_data();
         const auto &elem_buckets = utopia::stk::local_elements(bulk_data);
         const Size_t num_elem = utopia::stk::count_local_elements(bulk_data);
+        if (num_elem == 0) {
+            device_element_vectors = StkViewDevice_t<Scalar>("Coefficients", 0, 0);
+            UTOPIA_TRACE_REGION_END("GlobalToLocal(Stk,Intrepid2)");
+            return;
+        }
 
         // Dirty hack (FIXME once stk usage is a bit more profficient)
         auto *first_bucket = *elem_buckets.begin();

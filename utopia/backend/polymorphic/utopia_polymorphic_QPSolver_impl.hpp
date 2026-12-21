@@ -261,7 +261,9 @@ namespace utopia {
 
         impl_->set_box_constraints(this->get_box_constraints());
         impl_->update(this->get_operator());
-        return impl_->apply(rhs, sol);
+        const bool ok = impl_->apply(rhs, sol);
+        this->solution_status(impl_->solution_status());
+        return ok;
     }
 
 }  // namespace utopia

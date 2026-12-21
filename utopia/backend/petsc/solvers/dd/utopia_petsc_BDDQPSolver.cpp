@@ -129,7 +129,9 @@ namespace utopia {
             ok = impl_->solver->solve(impl_->op, impl_->op.righthand_side(), x_G);
 
             auto mprgp = std::dynamic_pointer_cast<MPRGP<Matrix, Vector>>(impl_->solver);
+            this->solution_status_.clear();
             if (mprgp) {
+                this->solution_status(mprgp->solution_status());
                 auto multigrid = std::dynamic_pointer_cast<SkeletonMultigrid>(mprgp->face_preconditioner());
                 if (multigrid) multigrid->report_iterations(mprgp->solution_status().iterates);
             }

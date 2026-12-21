@@ -35,6 +35,12 @@ namespace utopia {
 
         virtual ~FEFunctionInterface() = default;
 
+        virtual bool value_and_min_j(const Vector_t &, Scalar_t &, Scalar_t &) const { return false; }
+
+        virtual bool projected_hessian_and_gradient(const Vector_t &, Matrix_t &, Vector_t &) const {
+            return false;
+        }
+
         bool apply(const Vector_t & /*x*/, Vector_t & /*hessian_times_x*/) const override {
             assert(false);
             Utopia::Abort("Implement me!");
@@ -204,11 +210,13 @@ namespace utopia {
             in.get("output_path", output_path_);
         }
 
-        bool value(const Vector_t & /*point*/, Scalar_t &value) const override {
-            // assert(false && "IMPLEMENT ME");
-            // value = std::numeric_limits<Scalar_t>::signaling_NaN();
-            value = -12345678;
-            return false;
+        bool value(const Vector_t &x, Scalar_t &v) const override {
+            Scalar_t min_j;
+            return value_and_min_j(x, v, min_j);
+        }
+
+        bool value_and_min_j(const Vector_t &x, Scalar_t &v, Scalar_t &min_j) const override {
+            return assembler()->energy(x, v, min_j);
         }
 
         inline const std::shared_ptr<OmniAssembler_t> &mass_matrix_assembler() const { return mass_matrix_assembler_; }
@@ -281,11 +289,19 @@ namespace utopia {
             return true;
         }
 
+        bool projected_hessian_and_gradient(const Vector_t &x, Matrix_t &H, Vector_t &g) const override {
+            return assemble_system(x, H, g, true);
+        }
+
         bool hessian_and_gradient(const Vector_t &x, Matrix_t &H, Vector_t &g) const override {
+            return assemble_system(x, H, g, false);
+        }
+
+        bool assemble_system(const Vector_t &x, Matrix_t &H, Vector_t &g, const bool project) const {
             ensure_hessian(H);
             ensure_gradient(g);
 
-            if (!this->assembler()->assemble(x, H, g)) {
+            if (!(project ? assembler()->assemble_projected(x, H, g) : assembler()->assemble(x, H, g))) {
                 return false;
             }
 
@@ -490,10 +506,17 @@ namespace utopia {
             return true;
         }
 
+        bool projected_hessian_and_gradient(const Vector_t &x, Matrix_t &H, Vector_t &g) const override {
+            if (!fe_function_->projected_hessian_and_gradient(x, H, g)) return false;
+            return integrate_system(x, H, g);
+        }
+
         bool hessian_and_gradient(const Vector_t &x, Matrix_t &H, Vector_t &g) const override {
-            if (!fe_function_->hessian_and_gradient(x, H, g)) {
-                return false;
-            }
+            if (!fe_function_->hessian_and_gradient(x, H, g)) return false;
+            return integrate_system(x, H, g);
+        }
+
+        bool integrate_system(const Vector_t &x, Matrix_t &H, Vector_t &g) const {
 
             if (export_tensors_) {
                 rename("H", H);

@@ -31,7 +31,7 @@ namespace utopia {
         using Scalar = typename Traits<Vector>::Scalar;
         using SizeType = typename Traits<Vector>::SizeType;
 
-        /// p^T A p, g^T p, and the longest step for which x - alpha p is feasible. One global reduction.
+        /// p^T A p, g^T p, p^T p, and the longest step for which x - alpha p is feasible. One global reduction.
         static void curvature(const Vector &x,
                               const Vector &g,
                               const Vector &p,
@@ -40,6 +40,7 @@ namespace utopia {
                               const Vector &ub,
                               Scalar &pAp,
                               Scalar &g_p,
+                              Scalar &p_p,
                               Scalar &alpha_f) {
             auto v_x = const_local_view_device(x), v_g = const_local_view_device(g), v_p = const_local_view_device(p),
                  v_Ap = const_local_view_device(Ap), v_lb = const_local_view_device(lb),
@@ -49,12 +50,13 @@ namespace utopia {
             const Scalar *xx = data(v_x, n), *gg = data(v_g, n), *pp = data(v_p, n), *AA = data(v_Ap, n),
                          *ll = data(v_lb, n), *uu = data(v_ub, n);
 
-            Scalar s_pAp = 0, s_gp = 0, a = 1e15;
+            Scalar s_pAp = 0, s_gp = 0, s_pp = 0, a = 1e15;
 
             for (SizeType i = 0; i < n; ++i) {
                 const Scalar pi = pp[i];
                 s_pAp += pi * AA[i];
                 s_gp += gg[i] * pi;
+                s_pp += pi * pi;
 
                 // Distance to the bound in the direction of the step. The division is needed only for a shorter step, and
                 // an entry with pi == 0 is not limited by the bounds.
@@ -63,11 +65,12 @@ namespace utopia {
                 if (length > 0 && distance < a * length) a = distance / length;
             }
 
-            Scalar values[3] = {s_pAp, s_gp, a};
+            Scalar values[4] = {s_pAp, s_gp, s_pp, a};
             sum_and_min(x.comm().raw_comm(), values);
             pAp = values[0];
             g_p = values[1];
-            alpha_f = values[2];
+            p_p = values[2];
+            alpha_f = values[3];
         }
 
         /// x -= alpha p, g -= alpha Ap, and the free and chopped gradients with their squared norms (only local sums)
@@ -263,19 +266,20 @@ namespace utopia {
             const Scalar *a = static_cast<const Scalar *>(in);
             Scalar *b = static_cast<Scalar *>(inout);
 
-            // The length counts triplets
-            for (int k = 0; k < *len; ++k, a += 3, b += 3) {
+            // The length counts groups of four scalars
+            for (int k = 0; k < *len; ++k, a += 4, b += 4) {
                 b[0] += a[0];
                 b[1] += a[1];
-                if (a[2] < b[2]) b[2] = a[2];
+                b[2] += a[2];
+                if (a[3] < b[3]) b[3] = a[3];
             }
         }
 
-        /// Sums of the first two values and minimum of the third one
-        static void sum_and_min(MPI_Comm comm, Scalar (&values)[3]) {
+        /// Sums of the first three values and minimum of the fourth one
+        static void sum_and_min(MPI_Comm comm, Scalar (&values)[4]) {
             struct Reduction {
                 Reduction() {
-                    MPI_Type_contiguous(3, MPIType<Scalar>::value(), &type);
+                    MPI_Type_contiguous(4, MPIType<Scalar>::value(), &type);
                     MPI_Type_commit(&type);
                     MPI_Op_create(&sum_and_min_op, 1, &op);
                 }

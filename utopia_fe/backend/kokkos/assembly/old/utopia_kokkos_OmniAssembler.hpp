@@ -36,6 +36,9 @@ namespace utopia {
             bool assemble(const Vector &x, Matrix &jacobian) override;
             bool assemble(const Vector &x, Vector &fun) override;
 
+            bool energy(const Vector &x, Scalar &value, Scalar &min_j) override;
+            bool assemble_projected(const Vector &x, Matrix &matrix, Vector &gradient) override;
+
             // For linear only
             bool assemble(Matrix &jacobian) override;
             bool assemble(Vector &fun) override;
