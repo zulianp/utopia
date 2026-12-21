@@ -71,6 +71,9 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#ifdef UTOPIA_ENABLE_INTREPID2
+#include <Teuchos_LAPACK.hpp>
+#endif
 
 #ifdef UTOPIA_ENABLE_TINY_EXPR
 #include "utopia_kokkos_IncrementalForcingFunction.hpp"
@@ -687,7 +690,51 @@ namespace utopia {
                 return true;
             }
 
-            bool assemble_material(Matrix &mat, Vector &vec) {
+            // CPU fallback for a failed QP. Project the element stiffness before
+            // assembly, leaving the force, boundary terms and Newmark mass intact.
+            bool project_elements() {
+#ifdef UTOPIA_ENABLE_INTREPID2
+                if (domain.fe->empty()) return true;
+                if (!domain.has_matrix()) return false;
+                auto data = domain.matrix_accumulator->data();
+                auto elements = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), data);
+                const int n = elements.extent(1);
+                if (n == 0 || elements.extent(2) != elements.extent(1)) return false;
+                Teuchos::LAPACK<int, Scalar> lapack;
+                std::vector<Scalar> Q(n * n), eigenvalues(n), work(3 * n);
+                for (std::size_t cell = 0; cell < elements.extent(0); ++cell) {
+                    for (int j = 0; j < n; ++j) {
+                        for (int i = 0; i <= j; ++i) {
+                            const Scalar a = 0.5 * (elements(cell, i, j) + elements(cell, j, i));
+                            if (!std::isfinite(a)) return false;
+                            Q[i + j * n] = a;
+                            elements(cell, i, j) = elements(cell, j, i) = a;
+                        }
+                    }
+                    int info = 0;
+                    lapack.SYEV('V', 'U', n, Q.data(), n, eigenvalues.data(), work.data(), 3 * n, &info);
+                    if (info != 0) return false;
+                    // Replace each negative eigenvalue by its absolute value: |K| = K - 2 sum_{lambda < 0} lambda q q^T.
+                    for (int k = 0; k < n; ++k) {
+                        const Scalar lambda = eigenvalues[k];
+                        if (!std::isfinite(lambda)) return false;
+                        if (lambda >= 0) break;
+                        for (int j = 0; j < n; ++j) {
+                            for (int i = 0; i <= j; ++i) {
+                                elements(cell, i, j) -= 2 * lambda * Q[i + k * n] * Q[j + k * n];
+                                elements(cell, j, i) = elements(cell, i, j);
+                            }
+                        }
+                    }
+                }
+                Kokkos::deep_copy(data, elements);
+                return true;
+#else
+                return false;
+#endif
+            }
+
+            bool assemble_material(Matrix &mat, Vector &vec, const bool project = false) {
                 ensure_output(mat);
                 ensure_output(vec);
 
@@ -711,6 +758,7 @@ namespace utopia {
                     }
                 }
 
+                if (project && space->comm().max(project_elements() ? 0 : 1)) return false;
                 local_to_global_matrix_domain(mat);
                 local_to_global_vector_domain(vec);
                 local_to_global_vector_boundary(vec);
@@ -881,6 +929,15 @@ namespace utopia {
                 return impl_->energy(x, a->material_, value, min_j);
             }
             return false;
+        }
+
+        template <class FunctionSpace, class FE>
+        bool OmniAssembler<FunctionSpace, FE>::assemble_projected(const Vector &x, Matrix &matrix, Vector &fun) {
+            if (!impl_->domain.fe) return false;
+            impl_->update(x);
+            if (!impl_->assemble_material(matrix, fun, true)) return false;
+            impl_->cond_clear_buffers();
+            return impl_->gradient_is_valid(x, fun);
         }
 
         template <class FunctionSpace, class FE>

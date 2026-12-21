@@ -87,6 +87,8 @@ namespace utopia {
         virtual bool energy(const Vector &, Scalar &, Scalar &) { return false; }
 
         virtual bool assemble(const Vector &x, Matrix &hessian, Vector &gradient) = 0;
+        // Clamp negative eigenvalues before scattering element stiffnesses.
+        virtual bool assemble_projected(const Vector &, Matrix &, Vector &) { return false; }
         virtual bool assemble(const Vector &x, Matrix &jacobian) = 0;
         virtual bool assemble(const Vector &x, Vector &fun) = 0;
         virtual bool apply(const Vector &x, Vector &hessian_times_x) = 0;

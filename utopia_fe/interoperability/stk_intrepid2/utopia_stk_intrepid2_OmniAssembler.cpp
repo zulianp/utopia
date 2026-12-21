@@ -65,6 +65,10 @@ namespace utopia {
         return impl_->get_assembler().assemble(x, gradient);
     }
 
+    bool OmniAssembler<utopia::stk::FunctionSpace>::assemble_projected(const Vector &x, Matrix &H, Vector &g) {
+        return impl_->get_assembler().assemble_projected(x, H, g);
+    }
+
     bool OmniAssembler<utopia::stk::FunctionSpace>::energy(const Vector &x, Scalar &value, Scalar &min_j) {
         return impl_->get_assembler().energy(x, value, min_j);
     }

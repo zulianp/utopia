@@ -2,6 +2,7 @@
 #define UTOPIA_BOX_CONSTRAINED_FE_FUNCTION_HPP
 
 #include "utopia_BoxConstraints.hpp"
+#include "utopia_MPRGP.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -181,6 +182,7 @@ namespace utopia {
             in.get("print_active_set", print_active_set_);
             in.get("damping", damping_);
             in.get("line_search", line_search_);
+            in.get("project_on_failure", project_on_failure_);
             in.get("export_sqp_system", export_sqp_system_);
             // Pass the near null space (e.g., the rigid body modes) to the QP solver, e.g., for coarse spaces
             in.get("rigid_body_modes", rigid_body_modes_);
@@ -245,6 +247,7 @@ namespace utopia {
             }
 
             bool first = true;
+            bool projected = false;
             bool converged = false;
             for (int constraints_iter = 1; constraints_iter <= max_constraints_iterations_; ++constraints_iter) {
                 x_old = x;
@@ -253,7 +256,12 @@ namespace utopia {
                 bool material_converged = false;
                 converged = false;
                 for (int material_iter = 1; material_iter <= max_material_iterations;) {
-                    if (!fun.hessian_and_gradient(x, H, g)) {
+                    if (projected) {
+                        if (!fun.unconstrained()->projected_hessian_and_gradient(x, H, g)) {
+                            x.comm().root_print("Element tangent projection failed or is unsupported.");
+                            return false;
+                        }
+                    } else if (!fun.hessian_and_gradient(x, H, g)) {
                         return false;
                     }
 
@@ -380,6 +388,13 @@ namespace utopia {
 
                     auto &step = transformed ? increment_c : increment;
                     if (!qp_solver_->solve(transformed ? H_c : H, transformed ? g_c : g, step)) {
+                        if (project_on_failure_ && !projected &&
+                            qp_solver_->solution_status().reason == MPRGP<Matrix_t, Vector_t>::negative_curvature) {
+                            // Neither x nor the remaining bounds have changed. Retry this same QP once.
+                            x.comm().root_print("Tangent projection: negative curvature, retrying QP");
+                            projected = true;
+                            continue;
+                        }
                         x.comm().root_print("BoxConstrainedFEFunctionSolver: unable to solve QP");
                         return false;
                     }
@@ -411,6 +426,10 @@ namespace utopia {
                     if (box.upper_bound()) *box.upper_bound() -= step;
                     if (box.lower_bound()) *box.lower_bound() -= step;
                     x += increment;
+                    if (projected && alpha == 1 && damping_ == 1) {
+                        projected = false;
+                        if (this->verbose()) x.comm().root_print("Tangent projection: full step, restoring true tangent");
+                    }
 
                     if (fun.is_linear()) {
                         material_converged = true;
@@ -476,6 +495,7 @@ namespace utopia {
         int max_constraints_iterations_{10};
         Scalar_t damping_{1};
         bool line_search_{false};
+        bool project_on_failure_{false};
         Scalar_t material_iter_tol_{1e-6};
         Scalar_t rescale_{1};
         bool inverse_diagonal_scaling_{false};
