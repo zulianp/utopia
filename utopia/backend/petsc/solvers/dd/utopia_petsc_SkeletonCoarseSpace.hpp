@@ -71,6 +71,10 @@ namespace utopia {
          *              double, single, half: the inverse in this precision, of which half is stored because it is
          *              symmetric. The solution of the problem does not depend on it, since only the preconditioner
          *              changes.
+         * factor_processes: for nested, the number of processes of a node that factorize a coarse matrix coupled within
+         *              the node together. They are on one socket as long as it has enough processes. 0 (default):
+         *              depends on the size of the matrix, and never more than one socket has. The solution does not
+         *              depend on it.
          * profile:     time each phase of each level in the application (restriction, waiting for the group, exchange,
          *              solve, prolongation), with an additional barrier per level with groups, except for
          *              nested (default false)

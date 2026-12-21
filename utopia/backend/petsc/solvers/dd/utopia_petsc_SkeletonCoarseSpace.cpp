@@ -5,6 +5,7 @@
 #include "utopia_Tracer.hpp"
 #include "utopia_make_unique.hpp"
 #include "utopia_petsc_Matrix.hpp"
+#include "utopia_petsc_SharedCholesky.hpp"
 #include "utopia_petsc_Vector.hpp"
 
 #include <petscblaslapack.h>
@@ -102,6 +103,15 @@ namespace utopia {
             }
 
             return k;
+        }
+
+        void symmetrize(const int n, std::vector<double> &A) {
+            for (int c = 0; c < n; ++c) {
+                for (int r = 0; r < c; ++r) {
+                    const double v = 0.5 * (A[r + std::size_t(c) * n] + A[c + std::size_t(r) * n]);
+                    A[r + std::size_t(c) * n] = A[c + std::size_t(r) * n] = v;
+                }
+            }
         }
 
         /// Cholesky factorization (lower, column major). A small shift is added if the matrix is not definite.
@@ -398,7 +408,6 @@ namespace utopia {
             std::vector<double> sums;
 
             // Slots in shared memory for the sums of each coupled group, after the counter of the application
-            MPI_Win win{MPI_WIN_NULL};
             double *slots{nullptr};
             int stride{0};  // size of one of the two buffers, which alternate between applications
             int own_slot{0};
@@ -412,31 +421,39 @@ namespace utopia {
             std::vector<int> counts, displs;
             std::vector<double> gathered;
 
+            int root{0};  // rank in the group
+
             // From the sums of all coupled groups to the coefficients of this group, at the root: column-major
             int n_rows{0};
+            std::vector<int> all_k;     // functions of each body of all coupled groups
+            std::vector<double> all_T;  // and their combinations of the modes
             std::vector<double> K;
             std::vector<double> result;
 
             // One slot for the coefficients, if the group has several processes
-            MPI_Win result_win{MPI_WIN_NULL};
             double *result_slots{nullptr};
             int result_stride{0};
             std::vector<int> result_ids;  // the coefficients of this process in those of the group
         };
 
-        ~NestedExchange() { clear(); }
+        /// What a stage needs from MPI. It depends only on the groups and not on the functions, and is used again by the
+        /// next exchange with the same groups.
+        struct Resources {
+            bool initialized{false};
+            bool shared{false};
+            MPI_Comm roots{MPI_COMM_NULL};
+            SharedMemory slots, result_slots;
 
-        void clear() {
-            for (auto &s : stages) {
-                for (auto *win : {&s.win, &s.result_win}) {
-                    if (*win == MPI_WIN_NULL) continue;
-                    MPI_Win_unlock_all(*win);
-                    MPI_Win_free(win);
-                }
-                if (s.roots != MPI_COMM_NULL) MPI_Comm_free(&s.roots);
+            Resources() = default;
+            Resources(const Resources &) = delete;
+            Resources &operator=(const Resources &) = delete;
+            ~Resources() {
+                if (roots != MPI_COMM_NULL) MPI_Comm_free(&roots);
             }
-            stages.clear();
-        }
+        };
+
+        /// One for each stage. They have to outlive the exchange.
+        explicit NestedExchange(std::vector<std::unique_ptr<Resources>> &resources) : resources_(resources) {}
 
         static bool within_node(MPI_Comm comm) {
             int size = 1, node_size = 1, rank = 0;
@@ -455,30 +472,32 @@ namespace utopia {
          * @param coupling       the processes of all groups that are coupled with the group of this process
          * @param group_comm     the processes of this group
          * @param parent_labels  the bodies of all coupled groups together, nullptr for the last stage
-         * @param has_level      false if this stage only adds up
-         * @param n, factor      the coarse matrix
-         * @param own_offset     of the functions of this group in the coarse problem
+         * @param has_level      false if this stage only adds up. Otherwise the rows of the inverse have to follow with
+         *                       set_rows_of_inverse
          */
         void add_stage(const std::string &name,
                        MPI_Comm coupling,
                        MPI_Comm group_comm,
                        const Group &group,
                        const std::vector<PetscInt> *parent_labels,
-                       const bool has_level,
-                       const int n,
-                       const std::vector<double> &factor,
-                       const int own_offset) {
+                       const bool has_level) {
             Stage s;
             s.name = name;
             s.has_level = has_level;
-            s.shared = within_node(coupling);
+
+            if (resources_.size() == stages.size()) resources_.push_back(utopia::make_unique<Resources>());
+            auto &resources = *resources_[stages.size()];
+            const bool first = !resources.initialized;
+            if (first) resources.shared = within_node(coupling);
+            resources.initialized = true;
+            s.shared = resources.shared;
 
             // Another process for each stage, if the group is large enough
             int group_rank = 0, group_size = 1;
             MPI_Comm_rank(group_comm, &group_rank);
             MPI_Comm_size(group_comm, &group_size);
-            const int root = stages.empty() ? 0 : std::min(int(stages.size()) - 1, group_size - 1);
-            s.is_root = group_rank == root;
+            s.root = stages.empty() ? 0 : std::min(int(stages.size()) - 1, group_size - 1);
+            s.is_root = group_rank == s.root;
 
             int rank = 0, size = 1;
             MPI_Comm_rank(coupling, &rank);
@@ -542,40 +561,14 @@ namespace utopia {
                 for (int p = 0; p < n_modes; ++p) s.result_ids.push_back(body * n_modes + p);
             }
 
-            if (n > 0 && s.is_root) {
-                const int n_cols = n_all * n_modes;
-                s.K.assign(std::size_t(s.n_rows) * n_cols, 0.);
-
-                std::vector<double> e(n), y(n_cols);
-                int function = own_offset;
-                for (std::size_t l = 0; l < group.labels.size(); ++l) {
-                    for (int m = 0; m < group.k[l]; ++m, ++function) {
-                        std::fill(e.begin(), e.end(), 0.);
-                        e[function] = 1.;
-                        cholesky_solve(n, factor, e.data());
-
-                        int offset = 0;
-                        for (int c = 0; c < n_all; ++c) {
-                            for (int p = 0; p < n_modes; ++p) {
-                                double v = 0.;
-                                for (int q = 0; q < k[c]; ++q) v += T[std::size_t(c) * mm + p + q * n_modes] * e[offset + q];
-                                y[c * n_modes + p] = v;
-                            }
-                            offset += k[c];
-                        }
-
-                        for (int c = 0; c < n_cols; ++c) {
-                            double *col = &s.K[std::size_t(c) * s.n_rows + l * n_modes];
-                            for (int p = 0; p < n_modes; ++p) col[p] += group.T[l][p + m * n_modes] * y[c];
-                        }
-                    }
-                }
-            }
+            s.all_k = std::move(k);
+            s.all_T = std::move(T);
 
             if (s.shared) {
-                allocate(coupling, 2 * s.stride, s.win, s.slots);
+                s.slots = allocate(resources.slots, coupling, 2 * s.stride);
             } else {
-                MPI_Comm_split(coupling, s.is_root ? 0 : MPI_UNDEFINED, index, &s.roots);
+                if (first) MPI_Comm_split(coupling, s.is_root ? 0 : MPI_UNDEFINED, index, &resources.roots);
+                s.roots = resources.roots;
                 for (std::size_t g = 0; g + 1 < s.begin.size(); ++g) {
                     s.counts.push_back(s.begin[g + 1] - s.begin[g]);
                     s.displs.push_back(s.begin[g]);
@@ -585,10 +578,44 @@ namespace utopia {
 
             if (has_level && group_size > 1) {
                 s.result_stride = slot_size(s.n_rows);
-                allocate(group_comm, 2 * s.result_stride, s.result_win, s.result_slots);
+                s.result_slots = allocate(resources.result_slots, group_comm, 2 * s.result_stride);
             }
 
             stages.push_back(std::move(s));
+        }
+
+        /**
+         * The rows of the inverse of the coarse matrix for the functions of this group, in terms of the modes. Only at
+         * the root of the group.
+         * @param inverse  the columns of the inverse for the functions of this group (n x number of functions)
+         */
+        void set_rows_of_inverse(Stage &s, const Group &group, const int n, const std::vector<double> &inverse) {
+            const int n_all = s.all_k.size();
+            const int mm = n_modes * n_modes, n_cols = n_all * n_modes;
+            s.K.assign(std::size_t(s.n_rows) * n_cols, 0.);
+
+            std::vector<double> y(n_cols);
+            const double *e = inverse.data();
+            for (std::size_t l = 0; l < group.labels.size(); ++l) {
+                for (int m = 0; m < group.k[l]; ++m, e += n) {
+                    int offset = 0;
+                    for (int c = 0; c < n_all; ++c) {
+                        for (int p = 0; p < n_modes; ++p) {
+                            double v = 0.;
+                            for (int q = 0; q < s.all_k[c]; ++q) {
+                                v += s.all_T[std::size_t(c) * mm + p + q * n_modes] * e[offset + q];
+                            }
+                            y[c * n_modes + p] = v;
+                        }
+                        offset += s.all_k[c];
+                    }
+
+                    for (int c = 0; c < n_cols; ++c) {
+                        double *col = &s.K[std::size_t(c) * s.n_rows + l * n_modes];
+                        for (int p = 0; p < n_modes; ++p) col[p] += group.T[l][p + m * n_modes] * y[c];
+                    }
+                }
+            }
         }
 
         /// Sums over the blocks of this process, then over the whole process
@@ -640,7 +667,7 @@ namespace utopia {
             for (auto &s : stages) {
                 if (!s.has_level) continue;
                 const double *result = s.result.data();
-                if (s.result_win != MPI_WIN_NULL) {
+                if (s.result_slots) {
                     const double *slot = s.result_slots + (counter & 1) * s.result_stride;
                     wait_for(slot);
                     result = slot + 1;
@@ -669,27 +696,12 @@ namespace utopia {
             return int(std::lower_bound(sorted.begin(), sorted.end(), label) - sorted.begin());
         }
 
-        static void allocate(MPI_Comm comm, const int size, MPI_Win &win, double *&slots) {
-            const int cache_line = 64 / sizeof(double);
-            int rank = 0;
-            MPI_Comm_rank(comm, &rank);
-            double *base = nullptr;
-            MPI_Win_allocate_shared(rank == 0 ? MPI_Aint(size + cache_line) * sizeof(double) : 0, sizeof(double),
-                                    MPI_INFO_NULL, comm, &base, &win);
-            MPI_Aint bytes = 0;
-            int unit = 0;
-            MPI_Win_shared_query(win, 0, &bytes, &unit, &slots);
-
-            // The same memory for all processes, hence the same shift to the begin of a cache line
-            int shift = int((64 - reinterpret_cast<std::uintptr_t>(slots) % 64) % 64 / sizeof(double));
-            MPI_Bcast(&shift, 1, MPI_INT, 0, comm);
-            if (rank == 0) std::memset(slots, 0, std::size_t(size + cache_line) * sizeof(double));
-            slots += shift;
-            MPI_Win_lock_all(MPI_MODE_NOCHECK, win);
-            MPI_Win_sync(win);
-            MPI_Barrier(comm);
-            MPI_Win_sync(win);
+        static double *allocate(SharedMemory &memory, MPI_Comm comm, const int size) {
+            const std::size_t bytes = size * sizeof(double);
+            return reinterpret_cast<double *>(memory.get(comm, bytes, bytes));
         }
+
+        std::vector<std::unique_ptr<Resources>> &resources_;
 
         // A buffer is written again two applications later. By then its readers have finished with it, because the
         // values of the application in between depend on those that the readers wrote afterwards.
@@ -737,7 +749,7 @@ namespace utopia {
                     }
                 }
             }
-            if (s.result_win != MPI_WIN_NULL) write(s.result_slots + (counter & 1) * s.result_stride, s.result);
+            if (s.result_slots) write(s.result_slots + (counter & 1) * s.result_stride, s.result);
         }
 
         template <int N>
@@ -888,13 +900,12 @@ namespace utopia {
                 }
             }
 
-            void free_comm() {
+            void release() {
                 if (win != MPI_WIN_NULL) {
                     MPI_Win_unlock_all(win);
                     MPI_Win_free(&win);
                     slots = nullptr;
                 }
-                if (comm != MPI_COMM_SELF && comm != MPI_COMM_NULL) MPI_Comm_free(&comm);
                 comm = MPI_COMM_SELF;
             }
         };
@@ -980,12 +991,90 @@ namespace utopia {
 
         ~Impl() { clear(); }
 
+        /**
+         * The groups of processes of all levels, with what depends only on them. They are kept between the set-ups,
+         * since the creation of communicators and of shared memory takes longer than the factorizations.
+         */
+        struct Topology {
+            MPI_Comm comm{MPI_COMM_NULL};  // a duplicate, to recognize the processes
+            std::string groups;
+            std::vector<GroupSpec> specs;
+            std::vector<MPI_Comm> group_comms, coupling_comms;
+            bool groups_within_nodes{true};
+            int largest_first_group{1};
+
+            std::vector<std::unique_ptr<NestedExchange::Resources>> stages;
+            std::vector<SharedMemory> factors;
+
+            Topology(MPI_Comm comm_in, const std::string &groups_in) : groups(groups_in) {
+                MPI_Comm_dup(comm_in, &comm);
+                int rank = 0;
+                MPI_Comm_rank(comm, &rank);
+
+                specs = parse_groups(groups);
+                for (auto &spec : specs) {
+                    if (spec.kind == "ranks" && spec.size <= 0) {
+                        Utopia::Abort("SkeletonCoarseSpace: groups must be positive sizes, socket or node: " + groups);
+                    }
+                }
+
+                // Colors of the groups of each level, then of all processes for the coupling of the last level
+                std::vector<int> colors;
+                for (auto &spec : specs) colors.push_back(group_color(spec, comm));
+                colors.push_back(0);
+
+                const int n_levels = specs.size();
+                group_comms.assign(n_levels, MPI_COMM_NULL);
+                coupling_comms.assign(n_levels, MPI_COMM_NULL);
+                factors.resize(n_levels);
+
+                int within = 1;
+                for (int j = 0; j < n_levels; ++j) {
+                    MPI_Comm_split(comm, colors[j], rank, &group_comms[j]);
+                    MPI_Comm_split(comm, colors[j + 1], rank, &coupling_comms[j]);
+
+                    // Each group has to lie within one group of the next level
+                    int range[2] = {-colors[j + 1], colors[j + 1]};
+                    MPI_Allreduce(MPI_IN_PLACE, range, 2, MPI_INT, MPI_MAX, group_comms[j]);
+                    if (-range[0] != range[1]) {
+                        Utopia::Abort(
+                            "SkeletonCoarseSpace: the groups of a level are not nested in those of the next one: " +
+                            groups);
+                    }
+                    within = NestedExchange::within_node(group_comms[j]) && within;
+                }
+                MPI_Allreduce(MPI_IN_PLACE, &within, 1, MPI_INT, MPI_MIN, comm);
+                groups_within_nodes = within;
+
+                if (n_levels > 0) {
+                    MPI_Comm_size(group_comms[0], &largest_first_group);
+                    MPI_Allreduce(MPI_IN_PLACE, &largest_first_group, 1, MPI_INT, MPI_MAX, comm);
+                }
+            }
+
+            ~Topology() {
+                stages.clear();
+                factors.clear();
+                for (auto &c : group_comms) MPI_Comm_free(&c);
+                for (auto &c : coupling_comms) MPI_Comm_free(&c);
+                MPI_Comm_free(&comm);
+            }
+
+            bool is_for(MPI_Comm other, const std::string &other_groups) const {
+                int result = MPI_UNEQUAL;
+                MPI_Comm_compare(comm, other, &result);
+                return result == MPI_CONGRUENT && groups == other_groups;
+            }
+        };
+
+        std::unique_ptr<Topology> topology;
+
         void clear() {
             is_set_up = false;
             nested = nullptr;
             block_T.clear();
             block_k.clear();
-            for (auto &l : levels) l.free_comm();
+            for (auto &l : levels) l.release();
             levels.clear();
             S_Z = nullptr;
             if (coefficients) VecDestroy(&coefficients);
@@ -1023,6 +1112,121 @@ namespace utopia {
         std::vector<int> block_k;
 
         std::string block_inverse{"none"};
+        int factor_processes{0};
+
+        /// The coarse matrix of a level with groups, for exchange: nested
+        struct CoarseMatrix {
+            NestedExchange::Group group;
+            std::vector<double> columns;  // contribution of this process to the columns of its group (n x own_count)
+            int n{0}, own_offset{0}, own_count{0};
+        };
+
+        /**
+         * The rows of the inverse of each coarse matrix for the functions of each group, at the root of the group.
+         *
+         * A matrix that is coupled within a node exists once in the memory of the node, and some processes of one
+         * socket factorize it together. A matrix that is coupled between nodes is small. The root of each group, i.e.,
+         * one process of each node, gathers and factorizes it at the same time, and is not in the teams of the others.
+         */
+        bool invert_nested(std::vector<CoarseMatrix> &matrices) {
+            const auto &group_comms = topology->group_comms, &coupling_comms = topology->coupling_comms;
+            auto region = [](const char *name) {
+                UTOPIA_TRACE_REGION_BEGIN(std::string("SkeletonCoarseSpace::setup(") + name + ")");
+            };
+            auto end = []() { UTOPIA_TRACE_REGION_END(""); };
+
+            const int n_levels = matrices.size();
+            auto *stages = nested->stages.data() + (nested->stages.size() - n_levels);
+            bool ok = true;
+
+            region("memory");
+            bool available = true;
+            for (int j = 0; j < n_levels; ++j) available = available && (stages[j].shared || !stages[j].is_root);
+
+            const int socket = numa_node_of_this_process();
+            std::vector<std::unique_ptr<SharedCholesky>> factors(n_levels);
+            for (int j = 0; j < n_levels; ++j) {
+                if (!stages[j].shared) continue;
+                factors[j] = utopia::make_unique<SharedCholesky>(
+                    topology->factors[j], coupling_comms[j], matrices[j].n, socket, available, factor_processes);
+                available = available && !factors[j]->in_team();
+            }
+            end();
+
+            // The sum over the processes of a group
+            region("sum");
+            for (int j = 0; j < n_levels; ++j) {
+                auto &m = matrices[j];
+                int group_size = 1;
+                MPI_Comm_size(group_comms[j], &group_size);
+                if (group_size > 1) {
+                    const bool is_root = stages[j].is_root;
+                    MPI_Reduce(is_root ? MPI_IN_PLACE : m.columns.data(), is_root ? m.columns.data() : nullptr,
+                               int(m.columns.size()), MPI_DOUBLE, MPI_SUM, stages[j].root, group_comms[j]);
+                }
+                if (stages[j].shared) {
+                    factors[j]->contribute(m.own_offset, stages[j].is_root ? m.own_count : 0, m.columns.data());
+                }
+            }
+            end();
+
+            auto unit_vectors = [](const CoarseMatrix &m) {
+                std::vector<double> e(std::size_t(m.n) * m.own_count, 0.);
+                for (int c = 0; c < m.own_count; ++c) e[std::size_t(c) * m.n + m.own_offset + c] = 1.;
+                return e;
+            };
+
+            // Between nodes: each root has the whole matrix
+            region("between_nodes");
+            for (int j = 0; j < n_levels; ++j) {
+                if (stages[j].shared || !stages[j].is_root) continue;
+                auto &m = matrices[j];
+                int size = 1;
+                MPI_Comm_size(stages[j].roots, &size);
+                const int count = int(m.columns.size());
+                std::vector<int> counts(size), displs(size, 0);
+                MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, stages[j].roots);
+                for (int r = 1; r < size; ++r) displs[r] = displs[r - 1] + counts[r - 1];
+
+                std::vector<double> A(std::size_t(m.n) * m.n);
+                MPI_Allgatherv(m.columns.data(), count, MPI_DOUBLE, A.data(), counts.data(), displs.data(), MPI_DOUBLE,
+                               stages[j].roots);
+                symmetrize(m.n, A);
+                if (cholesky(m.n, A)) {
+                    auto e = unit_vectors(m);
+                    for (int c = 0; c < m.own_count; ++c) cholesky_solve(m.n, A, &e[std::size_t(c) * m.n]);
+                    nested->set_rows_of_inverse(stages[j], m.group, m.n, e);
+                } else {
+                    ok = false;
+                }
+            }
+            end();
+
+            region("factor");
+            for (auto &factor : factors) {
+                if (factor) factor->factorize();
+            }
+            end();
+
+            region("wait_and_copy");
+            std::vector<bool> definite(n_levels, true);
+            for (int j = 0; j < n_levels; ++j) {
+                if (factors[j]) definite[j] = factors[j]->share();
+                ok = ok && definite[j];
+            }
+            end();
+
+            region("solve");
+            for (int j = 0; j < n_levels; ++j) {
+                if (!factors[j] || !stages[j].is_root || !definite[j]) continue;
+                auto e = unit_vectors(matrices[j]);
+                factors[j]->solve(matrices[j].own_count, e.data());
+                nested->set_rows_of_inverse(stages[j], matrices[j].group, matrices[j].n, e);
+            }
+            end();
+
+            return ok;
+        }
 
         /// The block level for exchange: nested, from the sums of each block to its coefficients
         template <int N>
@@ -1069,6 +1273,7 @@ namespace utopia {
         in.get("exchange", impl_->exchange);
         in.get("reuse", impl_->reuse);
         in.get("block_inverse", impl_->block_inverse);
+        in.get("factor_processes", impl_->factor_processes);
         impl_->is_set_up = false;  // the settings may have changed
 
         if (impl_->exchange != "auto" && impl_->exchange != "allgather" && impl_->exchange != "allreduce" &&
@@ -1100,6 +1305,7 @@ namespace utopia {
         ptr->impl_->exchange = impl_->exchange;
         ptr->impl_->reuse = impl_->reuse;
         ptr->impl_->block_inverse = impl_->block_inverse;
+        ptr->impl_->factor_processes = impl_->factor_processes;
         return ptr;
     }
 
@@ -1141,6 +1347,11 @@ namespace utopia {
             }
         }
 
+        auto region = [](const char *name) {
+            UTOPIA_TRACE_REGION_BEGIN(std::string("SkeletonCoarseSpace::setup(") + name + ")");
+        };
+        auto end = []() { UTOPIA_TRACE_REGION_END(""); };
+
         impl_->clear();
         impl_->inv_diag = inv_diag;
         ++impl_->num_setups;
@@ -1153,18 +1364,16 @@ namespace utopia {
         const int n_skeleton = skeleton_dofs.size();
         const SizeType full_begin = matrix.row_range().begin();
 
-        const std::vector<GroupSpec> specs = parse_groups(impl_->groups);
-        for (auto &spec : specs) {
-            if (spec.kind == "ranks" && spec.size <= 0) {
-                Utopia::Abort("SkeletonCoarseSpace: groups must be positive sizes, socket or node: " + impl_->groups);
-            }
+        region("groups");
+        if (!impl_->topology || !impl_->topology->is_for(comm, impl_->groups)) {
+            impl_->topology = nullptr;
+            impl_->topology = utopia::make_unique<Impl::Topology>(comm, impl_->groups);
         }
+        const auto &specs = impl_->topology->specs;
+        const auto &group_comms = impl_->topology->group_comms, &coupling_comms = impl_->topology->coupling_comms;
+        end();
 
-        // Colors of the groups of each level, then of all processes for the coupling of the last level
-        std::vector<int> colors;
-        for (auto &spec : specs) colors.push_back(group_color(spec, comm));
-        colors.push_back(0);
-
+        region("bodies");
         // The modes on the skeleton, zero on the dofs with boundary conditions
         std::vector<std::vector<double>> z(n_modes, std::vector<double>(n_skeleton, 0.));
         for (int p = 0; p < n_modes; ++p) {
@@ -1189,6 +1398,10 @@ namespace utopia {
                 if (!is_constrained[local]) row_label[i] = labels[local];
             }
         }
+
+        end();
+
+        region("functions");
 
         // Blocks connected to each skeleton dof (through the local part of the matrix), one support per block and body
         std::vector<std::vector<int>> row_blocks(n_skeleton);
@@ -1260,7 +1473,6 @@ namespace utopia {
         std::vector<std::vector<int>> group_label_k(n_group_levels), group_label_offset(n_group_levels);
         std::vector<int> group_k(n_group_levels, 0);
         std::vector<bool> is_leader(n_group_levels, false);
-        std::vector<MPI_Comm> group_comms(n_group_levels, MPI_COMM_NULL), coupling_comms(n_group_levels, MPI_COMM_NULL);
 
         std::vector<PetscInt> local_labels;
         for (int i = 0; i < n_skeleton; ++i) {
@@ -1270,19 +1482,6 @@ namespace utopia {
         local_labels.erase(std::unique(local_labels.begin(), local_labels.end()), local_labels.end());
 
         for (int j = 0; j < n_group_levels; ++j) {
-            MPI_Comm_split(comm, colors[j], rank, &group_comms[j]);
-            MPI_Comm_split(comm, colors[j + 1], rank, &coupling_comms[j]);
-
-            // Each group has to lie within one group of the next level
-            {
-                int range[2] = {-colors[j + 1], colors[j + 1]};
-                MPI_Allreduce(MPI_IN_PLACE, range, 2, MPI_INT, MPI_MAX, group_comms[j]);
-                if (-range[0] != range[1]) {
-                    Utopia::Abort("SkeletonCoarseSpace: the groups of a level are not nested in those of the next one: " +
-                                  impl_->groups);
-                }
-            }
-
             int group_rank = 0, group_size = 1;
             MPI_Comm_rank(group_comms[j], &group_rank);
             MPI_Comm_size(group_comms[j], &group_size);
@@ -1381,7 +1580,10 @@ namespace utopia {
             return v;
         };
 
+        end();
+
         // Assemble Z
+        region("Z");
         Mat Z = nullptr;
         {
             std::vector<PetscInt> d_nnz(n_skeleton, 0), o_nnz(n_skeleton, 0);
@@ -1440,6 +1642,7 @@ namespace utopia {
 
         PetscMatrix Z_wrapper{PetscCommunicator(comm)};
         Z_wrapper.own(Z);
+        end();
 
         // S Z, from which each level forms its own block of Z^T S Z. The couplings between levels, which the
         // combinations do not use, are never formed: for functions spread over many processes they would have to be
@@ -1447,22 +1650,20 @@ namespace utopia {
         const bool multiplicative = impl_->combination == "multiplicative";
         auto S_Z = std::make_shared<PetscMatrix>(PetscCommunicator(comm));
 
-        if (!schur.multiply(Z_wrapper, *S_Z)) {
-            for (int j = 0; j < n_group_levels; ++j) {
-                MPI_Comm_free(&group_comms[j]);
-                MPI_Comm_free(&coupling_comms[j]);
-            }
-            return false;
-        }
+        UTOPIA_TRACE_REGION_BEGIN("SkeletonCoarseSpace::setup(product)");
+        const bool multiplied = schur.multiply(Z_wrapper, *S_Z);
+        UTOPIA_TRACE_REGION_END("");
+        if (!multiplied) return false;
 
         Mat sz = S_Z->raw_type();
         PetscInt sz_row_begin = 0;
         MatGetOwnershipRange(sz, &sz_row_begin, nullptr);
         bool ok = true;
 
-        // Z_l^T (S Z_l) from the rows of this process. to_level maps a column of Z to the level, or returns -1.
+        // (Z_l^T (S Z_l))^T from the rows of this process. Only its columns for the functions of this process or group
+        // are not zero (n x own_count). to_level maps a column of Z to the level, or returns -1.
         auto local_block = [&](const Impl::Level &level, const std::function<int(PetscInt)> &to_level) {
-            std::vector<double> dense(level.n * level.n, 0.);
+            std::vector<double> dense(std::size_t(level.n) * level.own_count, 0.);
             std::vector<std::pair<int, double>> row;
             for (int i = 0; i < n_skeleton; ++i) {
                 if (level.rowptr[i] == level.rowptr[i + 1]) continue;
@@ -1480,9 +1681,9 @@ namespace utopia {
                 MatRestoreRow(sz, r, &ncols, &cols, &vals);
 
                 for (int k = level.rowptr[i]; k < level.rowptr[i + 1]; ++k) {
-                    const int a = level.colidx[k];
+                    double *column = &dense[std::size_t(level.colidx[k] - level.own_offset) * level.n];
                     const double z_a = level.values[k];
-                    for (auto &e : row) dense[a + e.first * level.n] += z_a * e.second;
+                    for (auto &e : row) column[e.first] += z_a * e.second;
                 }
             }
             return dense;
@@ -1490,22 +1691,15 @@ namespace utopia {
 
         // Symmetric part, then Cholesky
         auto factorize = [&](Impl::Level &level) {
-            const int n = level.n;
-            for (int r = 0; r < n; ++r) {
-                for (int c = r + 1; c < n; ++c) {
-                    const double v = 0.5 * (level.factor[r + c * n] + level.factor[c + r * n]);
-                    level.factor[r + c * n] = level.factor[c + r * n] = v;
-                }
-            }
-            return cholesky(n, level.factor);
+            symmetrize(level.n, level.factor);
+            return cholesky(level.n, level.factor);
         };
 
         // One exchange for all levels: the groups have to lie within a node
+        region("exchange");
         bool nested = !multiplicative && impl_->exchange == "nested";
         if (nested) {
-            int possible = 1;
-            for (int j = 0; j < n_group_levels; ++j) possible = NestedExchange::within_node(group_comms[j]) && possible;
-            nested = PetscCommunicator(comm).min(possible);
+            nested = impl_->topology->groups_within_nodes;
             if (!nested) {
                 PetscCommunicator(comm).root_print(
                     "SkeletonCoarseSpace: groups larger than a node, exchange auto instead of nested\n");
@@ -1513,7 +1707,7 @@ namespace utopia {
         }
 
         if (nested) {
-            impl_->nested = utopia::make_unique<NestedExchange>();
+            impl_->nested = utopia::make_unique<NestedExchange>(impl_->topology->stages);
             auto &ne = *impl_->nested;
             ne.n_modes = n_modes;
             ne.local_labels = local_labels;
@@ -1538,22 +1732,19 @@ namespace utopia {
             ne.coefficients.resize(local_labels.size() * n_modes);
 
             // Larger groups in the first level: a stage that only adds up the processes of each group
-            if (n_group_levels > 0) {
-                int largest = 1;
-                MPI_Comm_size(group_comms[0], &largest);
-                MPI_Allreduce(MPI_IN_PLACE, &largest, 1, MPI_INT, MPI_MAX, comm);
-                if (largest > 1) {
-                    NestedExchange::Group self;
-                    self.labels = local_labels;
-                    self.k.assign(local_labels.size(), 0);
-                    self.T.resize(local_labels.size());
-                    self.is_leader = true;
-                    ne.add_stage("processes", group_comms[0], MPI_COMM_SELF, self, &group_labels[0], false, 0, {}, 0);
-                }
+            if (impl_->topology->largest_first_group > 1) {
+                NestedExchange::Group self;
+                self.labels = local_labels;
+                self.k.assign(local_labels.size(), 0);
+                self.T.resize(local_labels.size());
+                self.is_leader = true;
+                ne.add_stage("processes", group_comms[0], MPI_COMM_SELF, self, &group_labels[0], false);
             }
         }
+        end();
 
         // Block level: the block functions of this process, coupled within the process
+        UTOPIA_TRACE_REGION_BEGIN("SkeletonCoarseSpace::setup(blocks)");
         if (n_block_functions > 0 || impl_->block_modes) {
             Impl::Level level;
             level.name = "blocks";
@@ -1589,7 +1780,11 @@ namespace utopia {
             impl_->levels.push_back(std::move(level));
         }
 
+        UTOPIA_TRACE_REGION_END("");
+
         // Group levels: the coarse problem of the groups within each coupling group, the same on all its processes
+        region("coarse_matrices");
+        std::vector<Impl::CoarseMatrix> coarse_matrices;  // exchange: nested
         for (int j = 0; j < n_group_levels; ++j) {
             MPI_Comm cc = coupling_comms[j];
             int cc_size = 1;
@@ -1638,17 +1833,13 @@ namespace utopia {
                 level.rowptr.push_back(level.colidx.size());
             }
 
-            const auto dense = local_block(level, [&](const PetscInt c) {
+            auto columns = local_block(level, [&](const PetscInt c) {
                 const auto it = std::upper_bound(starts.begin(), starts.end(), int(c));
                 if (it == starts.begin()) return -1;
                 const int a = int(it - starts.begin()) - 1;
                 const int local = int(c) - starts[a];
                 return local < counts[a] ? offsets[a] + local : -1;
             });
-
-            level.factor.resize(n * n);
-            MPI_Allreduce(dense.data(), level.factor.data(), n * n, MPI_DOUBLE, MPI_SUM, cc);
-            ok = factorize(level) && ok;
 
             if (nested) {
                 NestedExchange::Group group;
@@ -1657,16 +1848,27 @@ namespace utopia {
                 group.T = group_T[j];
                 group.is_leader = is_leader[j];
                 impl_->nested->add_stage(level.name, cc, group_comms[j], group,
-                                         j + 1 < n_group_levels ? &group_labels[j + 1] : nullptr, true, n, level.factor,
-                                         level.own_offset);
-            } else if (!multiplicative && impl_->exchange != "allreduce") {
-                Impl::setup_exchange(level, impl_->exchange != "allgather");
+                                         j + 1 < n_group_levels ? &group_labels[j + 1] : nullptr, true);
+                coarse_matrices.push_back({std::move(group), std::move(columns), n, level.own_offset, own_k});
+            } else {
+                // Every process computes the whole factor
+                std::vector<double> dense(std::size_t(n) * n, 0.);
+                std::copy(columns.begin(), columns.end(), dense.begin() + std::size_t(level.own_offset) * n);
+                level.factor.resize(dense.size());
+                MPI_Allreduce(dense.data(), level.factor.data(), n * n, MPI_DOUBLE, MPI_SUM, cc);
+                ok = factorize(level) && ok;
+                if (!multiplicative && impl_->exchange != "allreduce") {
+                    Impl::setup_exchange(level, impl_->exchange != "allgather");
+                }
             }
 
             level.buffer.resize(n);
             impl_->levels.push_back(std::move(level));
-            MPI_Comm_free(&group_comms[j]);
         }
+
+        end();
+
+        if (nested) ok = impl_->invert_nested(coarse_matrices) && ok;
 
         if (multiplicative) impl_->S_Z = S_Z;
 

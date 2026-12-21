@@ -1191,6 +1191,7 @@ namespace utopia {
                                                                       param("block_modes", block_modes),
                                                                       param("exchange", variant.first),
                                                                       param("block_inverse", variant.second),
+                                                                      param("factor_processes", int(coarse.size())),
                                                                       param("verbose", verbose))),
                                                      param("inner_solver",
                                                            param_list(param("atol", 1e-11),
