@@ -471,6 +471,7 @@ namespace utopia {
         void run() {
             UTOPIA_RUN_TEST(MPRGP_DD);
             UTOPIA_RUN_TEST(MPRGP_diagonal_scaling);
+            UTOPIA_RUN_TEST(MPRGP_curvature);
             UTOPIA_RUN_TEST(MPRGP_boundary_values);
             UTOPIA_RUN_TEST(MPRGP_inaccurate_eigenvalue);
             UTOPIA_RUN_TEST(MPRGP_kernels);
@@ -620,6 +621,89 @@ namespace utopia {
             }
         }
 
+        void MPRGP_curvature() {
+            Matrix A;
+            Vector b, upper_bound;
+            create_diffusion_2D(8, 0., A, b, upper_bound);
+            Vector x(layout(b), 0.);
+            MPRGP<Matrix, Vector> solver;
+            solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
+
+            for (bool single : {true, false}) {
+                auto options = param_list(param("single_reduction", single));
+                solver.read(options);
+                x.set(0.);
+                solver.max_it(1);
+                utopia_test_assert(!solver.solve(A, b, x));
+                utopia_test_assert(solver.solution_status().reason == ConvergenceReason::DIVERGED_MAX_IT);
+                solver.max_it(10000);
+                x.set(0.);
+
+                // A free direction, then a chopped gradient pointing into the box.
+                A *= -1.;
+                utopia_test_assert(!solver.solve(A, b, x));
+                utopia_test_assert(solver.solution_status().reason == solver.negative_curvature);
+                upper_bound.set(0.);
+                solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
+                b *= -1.;
+                x.set(0.);
+                utopia_test_assert(!solver.solve(A, b, x));
+                utopia_test_assert(solver.solution_status().reason == solver.negative_curvature);
+
+                // Zero curvature with a nonzero projected gradient is not stationarity.
+                A *= 0.;
+                x.set(0.);
+                utopia_test_assert(!solver.solve(A, b, x));
+                utopia_test_assert(solver.solution_status().reason == solver.zero_curvature);
+                b.set(0.);
+                utopia_test_assert(solver.solve(A, b, x));
+                utopia_test_assert(solver.solution_status().reason == ConvergenceReason::CONVERGED_FNORM_ABS);
+                if (single) {
+                    create_diffusion_2D(8, 0., A, b, upper_bound);
+                    solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
+                }
+            }
+
+            // A nominal upper gap of 1e5 means no contact constraint in Moonolith.
+            auto params = param_list(param("curvature_infinity", 1e5));
+            solver.read(params);
+            upper_bound.set(1e5);
+            solver.set_box_constraints(make_upper_bound_constraints(make_ref(upper_bound)));
+            b.set(1.);
+            x.set(0.);
+            utopia_test_assert(!solver.solve(A, b, x));
+            utopia_test_assert(solver.solution_status().reason == solver.zero_curvature);
+            utopia_test_assert(norm2(x) == 0.);
+            upper_bound.set(0.);
+            Vector lower_bound(layout(b), -1.);
+            solver.set_box_constraints(BoxConstraints<Vector>(make_ref(lower_bound), make_ref(upper_bound)));
+            for (const Scalar sign : {-1., 1.}) {
+                b.set(sign);
+                // Flat free direction and flat chopped gradient, both with a finite blocking bound.
+                for (const Scalar start : {-0.5, sign < 0 ? 0. : -1.}) {
+                    x.set(start);
+                    utopia_test_assert(solver.solve(A, b, x));
+                    utopia_test_assert(norm2(x - (sign < 0 ? lower_bound : upper_bound)) < 1e-12);
+                }
+            }
+
+            // A first direction with a tiny negative eigenvalue is flat at the operator scale.
+            Vector diagonal(layout(b), 1.);
+            b.set(0.);
+            {
+                Write<Vector> wd(diagonal), wb(b);
+                if (range(b).inside(0)) {
+                    diagonal.set(0, -std::numeric_limits<Scalar>::epsilon());
+                    b.set(0, -0.25);
+                }
+            }
+            A = diag(diagonal);
+            x.set(0.);
+            utopia_test_assert(solver.solve(A, b, x));
+            utopia_test_assert(solver.solution_status().iterates > 1);
+            utopia_test_assert(std::abs(sum(x) + 1.) < 1e-12);
+        }
+
         // The solver has to converge also if the largest eigenvalue is underestimated
         void MPRGP_inaccurate_eigenvalue() {
             Matrix A;
@@ -682,8 +766,9 @@ namespace utopia {
             // For all the entries, and where nothing limits the step
             for (const Scalar scale : {1., 0.}) {
                 Vector q = scale * p;
-                Scalar q_Ap, g_q, alpha;
-                Kernels::curvature(x, g, q, Ap, lb, ub, q_Ap, g_q, alpha);
+                Scalar q_Ap, g_q, q_q, alpha;
+                Kernels::curvature(x, g, q, Ap, lb, ub, q_Ap, g_q, q_q, alpha);
+                utopia_test_assert(approxeq(q_q, Scalar(dot(q, q)), 1e-10));
                 utopia_test_assert(approxeq(q_Ap, Scalar(dot(q, Ap)), 1e-10));
                 utopia_test_assert(approxeq(g_q, Scalar(dot(g, q)), 1e-10));
                 utopia_test_assert(alpha == solver.get_alpha_f(x, q, lb, ub, h1, h2));

@@ -49,6 +49,9 @@ namespace utopia {
         using Fused = std::integral_constant<bool, Kernels::enabled>;
 
     public:
+        static constexpr int negative_curvature = -10;
+        static constexpr int zero_curvature = -2;
+
         using Super::solve;
         using Super::update;
 
@@ -58,6 +61,7 @@ namespace utopia {
         void read(Input &in) override {
             OperatorBasedQPSolver<Matrix, Vector>::read(in);
             in.get("eig_comp_tol", eps_eig_est_);
+            in.get("curvature_infinity", curvature_infinity_);
             in.get("power_method_max_it", power_method_max_it_);
             in.get("hardik_variant", hardik_variant_);
             in.get("use_right_preconditioner", use_right_preconditioner_);
@@ -69,6 +73,7 @@ namespace utopia {
 
         void print_usage(std::ostream &os) const override {
             OperatorBasedQPSolver<Matrix, Vector>::print_usage(os);
+            this->print_param_usage(os, "curvature_infinity", "double", "No-bound sentinel for flat steps.", "9e9");
             this->print_param_usage(os, "eig_comp_tol", "double", "Tolerance of eigen solver.", "1e-1");
             this->print_param_usage(
                 os, "power_method_max_it", "int", "Maximum number of iterations used inside of power method.", "10");
@@ -173,10 +178,6 @@ namespace utopia {
 
             const Scalar gamma = 1.0;
 
-            // Fixed step-length of the expansion step. It is computed only if needed, since the estimate of the largest
-            // eigenvalue costs several applications of the operator.
-            Scalar alpha_bar = -1;
-
             Scalar pAp, beta_beta, fi_fi, gp_dot, g_betta, beta_Abeta, d_Ap;
 
             SizeType it = 0;
@@ -215,6 +216,42 @@ namespace utopia {
 
             dots(beta, beta, beta_beta, fi, fi, fi_fi);
 
+            gnorm = std::sqrt(beta_beta + fi_fi);
+            if (gnorm == 0) return this->check_convergence(0, 0, 1, 1);
+
+            // Use the same operator scale for the first and later directions, including rigid modes.
+            const Scalar scale = std::abs(this->power_method(A));
+            Scalar alpha_bar = scale > 0 ? 1.95 / scale : std::numeric_limits<Scalar>::max();
+            auto step_length = [&](Scalar dAd, Scalar dd, Scalar gd, const Vector &direction, bool &flat) {
+                const Scalar tol = 64 * std::numeric_limits<Scalar>::epsilon() * scale * dd;
+                flat = dAd <= tol;
+                if (dd > 0 && std::isfinite(dd) && std::isfinite(dAd) && std::isfinite(gd) &&
+                    std::isfinite(scale)) {
+                    if (!flat) {
+                        alpha_cg = gd / dAd;
+                        if (std::isfinite(alpha_cg)) return true;
+                    } else if (dAd >= -tol) {
+                        const Scalar feasible = get_alpha_f(x, direction, *lb, *ub, help_f1, help_f2);
+                        if (feasible > 0 && feasible < curvature_infinity_ &&
+                            feasible * std::sqrt(dd) < curvature_infinity_ / 2) {
+                            alpha_cg = std::min(feasible, alpha_bar);
+                            return true;
+                        }
+                    }
+                }
+
+                auto &status = this->solution_status_;
+                status.iterates = it;
+                status.gradient_norm = gnorm;
+                status.relative_gradient_norm = it ? gnorm / gnorm0 : 1;
+                status.reason = dAd < -tol ? negative_curvature : zero_curvature;
+                if (rhs.comm().rank() == 0) {
+                    utopia::err() << "MPRGP: " << (dAd < -tol ? "negative" : "zero")
+                                  << " curvature at iteration " << it << ", projected gradient " << gnorm << "\n";
+                }
+                return false;
+            };
+
             while (!converged) {
                 // If true the next direction is conjugated with the current one, otherwise we restart
                 bool conjugate = false;
@@ -225,17 +262,19 @@ namespace utopia {
                 if (beta_beta <= (gamma * gamma * fi_fi)) {
                     A.apply(p, Ap);
 
-                    curvature(Fused(), x, *lb, *ub, pAp, gp_dot, alpha_f);
+                    Scalar pp;
+                    curvature(Fused(), x, *lb, *ub, pAp, gp_dot, pp, alpha_f);
+                    bool flat;
+                    if (!step_length(pAp, pp, gp_dot, p, flat)) return false;
+                    conjugate = !flat && alpha_cg <= alpha_f;
 
-                    // detecting negative curvature
-                    if (pAp <= 0.0) {
-                        return true;
-                    }
-
-                    alpha_cg = gp_dot / pAp;
-                    conjugate = alpha_cg <= alpha_f;
-
-                    if (hardik_variant_) {
+                    if (flat) {
+                        // Restart on the new face without dividing by pAp.
+                        x -= alpha_cg * p;
+                        this->project(*lb, *ub, x);
+                        A.apply(x, g);
+                        g -= rhs;
+                    } else if (hardik_variant_) {
                         x -= alpha_cg * p;
 
                         if (rprecond) {
@@ -272,11 +311,6 @@ namespace utopia {
                         x -= alpha_f * p;
                         g -= alpha_f * Ap;
 
-                        if (alpha_bar < 0) {
-                            // Uses fi, help_f1, and help_f2 as buffers
-                            alpha_bar = 1.95 / this->power_method(A);
-                        }
-
                         this->get_fi(x, g, *lb, *ub, fi);
 
                         if (rprecond) {
@@ -296,19 +330,15 @@ namespace utopia {
                     A.apply(beta, Abeta);
 
                     dots(g, beta, g_betta, beta, Abeta, beta_Abeta);
-                    // detecting negative curvature
-                    if (beta_Abeta <= 0.0) {
-                        if (this->verbose()) {
-                            PrintInfo::print_iter_status(it, {gnorm, gnorm / gnorm0});
-                        }
-
-                        return true;
-                    }
-
-                    alpha_cg = g_betta / beta_Abeta;
+                    bool flat;
+                    if (!step_length(beta_Abeta, beta_beta, g_betta, beta, flat)) return false;
                     x -= alpha_cg * beta;
 
-                    if (rprecond) {
+                    if (flat) {
+                        this->project(*lb, *ub, x);
+                        A.apply(x, g);
+                        g -= rhs;
+                    } else if (rprecond) {
                         // Preconditioning 3)
                         preconditioner->apply(rhs, x);
                         A.apply(x, g);
@@ -331,7 +361,7 @@ namespace utopia {
                 gnorm = std::sqrt(beta_beta + fi_fi);
 
                 if (it == 0) {
-                    gnorm0 = gnorm;
+                    gnorm0 = gnorm == 0 ? 1 : gnorm;
                 }
 
                 it++;
@@ -340,7 +370,7 @@ namespace utopia {
                 converged = this->check_convergence(it, gnorm, gnorm / gnorm0, 1);
             }
 
-            return converged;
+            return this->solution_status().reason > 0;
         }
 
         /// The constrained rows have only the diagonal entry
@@ -602,8 +632,9 @@ namespace utopia {
 
                 const Scalar gnorm = std::sqrt(beta_beta + fi_fi);
 
+                if (is_first && gnorm == 0) return finish(this->check_convergence(0, 0, 1, 1));
                 if (!is_first) {
-                    if (it == 0) gnorm0 = gnorm;
+                    if (it == 0) gnorm0 = gnorm == 0 ? 1 : gnorm;
                     const bool is_small = gnorm < this->atol() || gnorm < this->rtol() * gnorm0;
 
                     if (is_small && !is_exact) {
@@ -623,10 +654,21 @@ namespace utopia {
 
                     ++it;
                     print_iteration(it, gnorm, gnorm / gnorm0);
-                    if (this->check_convergence(it, gnorm, gnorm / gnorm0, 1)) return finish(true);
+                    if (this->check_convergence(it, gnorm, gnorm / gnorm0, 1)) {
+                        return finish(this->solution_status().reason > 0);
+                    }
                 }
 
                 is_first = false;
+
+                auto curvature_failure = [&](Scalar value) {
+                    auto &status = this->solution_status_;
+                    status.iterates = it;
+                    status.gradient_norm = gnorm;
+                    status.relative_gradient_norm = it ? gnorm / gnorm0 : 1;
+                    status.reason = value < 0 ? negative_curvature : zero_curvature;
+                    return finish(false);
+                };
 
                 if (beta_beta <= fi_fi) {
                     const Scalar c = conjugate ? d_Ap / pAp : Scalar(0);
@@ -653,7 +695,7 @@ namespace utopia {
                     }
 
                     // detecting negative curvature
-                    if (pAp <= 0.0) return finish(true);
+                    if (!std::isfinite(pAp) || pAp <= 0.0) return curvature_failure(pAp);
 
                     alpha = gp / pAp;
                     limit_ = Kernels::max_step(x, p, lb, ub);
@@ -682,7 +724,7 @@ namespace utopia {
 
                     Scalar g_beta, beta_Abeta;
                     dots(g, beta, g_beta, beta, Ax, beta_Abeta);
-                    if (beta_Abeta <= 0.0) return finish(true);
+                    if (!std::isfinite(beta_Abeta) || beta_Abeta <= 0.0) return curvature_failure(beta_Abeta);
 
                     x -= (g_beta / beta_Abeta) * beta;
                     g -= (g_beta / beta_Abeta) * Ax;
@@ -701,8 +743,9 @@ namespace utopia {
                        const Vector &ub,
                        Scalar &pAp,
                        Scalar &g_p,
+                       Scalar &pp,
                        Scalar &alpha_f) {
-            dots(p, Ap, pAp, g, p, g_p);
+            dots(p, Ap, pAp, g, p, g_p, p, p, pp);
             alpha_f = get_alpha_f(x, p, lb, ub, help_f1, help_f2);
         }
 
@@ -712,8 +755,9 @@ namespace utopia {
                        const Vector &ub,
                        Scalar &pAp,
                        Scalar &g_p,
+                       Scalar &pp,
                        Scalar &alpha_f) {
-            Kernels::curvature(x, g, p, Ap, lb, ub, pAp, g_p, alpha_f);
+            Kernels::curvature(x, g, p, Ap, lb, ub, pAp, g_p, pp, alpha_f);
         }
 
         /**
@@ -846,7 +890,21 @@ namespace utopia {
             A.apply(help_f2, help_f1);
 
             while (!converged) {
-                help_f2 = Scalar(1.0 / Scalar(norm2(help_f1))) * help_f1;
+                const Scalar length = norm2(help_f1);
+                if (length == 0) {
+                    if (it != 0) return 0;
+                    // A constant seed can be a rigid mode. Retry with a nonconstant seed.
+                    {
+                        auto seed = view_device(help_f2);
+                        parallel_for(range_device(help_f2), UTOPIA_LAMBDA(const SizeType i) {
+                            seed.set(i, Scalar(1 + i % 17));
+                        });
+                    }
+                    A.apply(help_f2, help_f1);
+                    ++it;
+                    continue;
+                }
+                help_f2 = Scalar(1.0 / length) * help_f1;
 
                 lambda_old = lambda;
 
@@ -854,8 +912,8 @@ namespace utopia {
                 A.apply(help_f2, help_f1);
                 lambda = dot(help_f2, help_f1);
 
-                fi = help_f2 - help_f1;
-                gnorm = norm2(fi);
+                Ax = help_f2 - help_f1;
+                gnorm = norm2(Ax);
 
                 converged = ((gnorm < eps_eig_est_) || (std::abs(lambda_old - lambda) < eps_eig_est_) ||
                              it > power_method_max_it_)
@@ -896,6 +954,7 @@ namespace utopia {
         // Description of the rows with linear constraints
         Vector n_off_diag_, matrix_diag_;
 
+        Scalar curvature_infinity_{9e9};  // Default placeholder in BoxConstraints
         Scalar eps_eig_est_;
         SizeType power_method_max_it_;
 
