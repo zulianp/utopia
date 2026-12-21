@@ -168,10 +168,18 @@ namespace utopia {
         // Incremental potential of the Newmark step:
         // E(x) = Psi(x) - f^T x + 2/dt^2 (x - x_pred)^T M (x - x_pred), x_pred = x_n + dt v_n + dt^2/4 a_n
         bool value(const Vector_t &x, Scalar_t &v) const override {
-            if (!this->function()->value(x, v)) {
-                return false;
-            }
+            if (!this->function()->value(x, v)) return false;
+            add_inertia(x, v);
+            return true;
+        }
 
+        bool value_and_min_j(const Vector_t &x, Scalar_t &v, Scalar_t &min_j) const override {
+            if (!this->function()->value_and_min_j(x, v, min_j)) return false;
+            add_inertia(x, v);
+            return true;
+        }
+
+        void add_inertia(const Vector_t &x, Scalar_t &v) const {
             if (!state_->has_zero_density) {
                 const Scalar_t dt = this->delta_time();
                 const Scalar_t dt2 = dt * dt;
@@ -183,8 +191,6 @@ namespace utopia {
                 Vector_t Mdx = (*this->mass_matrix()) * dx;
                 v += (2 / dt2) * dot(dx, Mdx);
             }
-
-            return true;
         }
 
         bool update_IVP(const Vector_t &x) override {

@@ -83,6 +83,9 @@ namespace utopia {
 
         virtual ~FEAssembler() = default;
 
+        // Potential and minimum deformation Jacobian for a trial displacement.
+        virtual bool energy(const Vector &, Scalar &, Scalar &) { return false; }
+
         virtual bool assemble(const Vector &x, Matrix &hessian, Vector &gradient) = 0;
         virtual bool assemble(const Vector &x, Matrix &jacobian) = 0;
         virtual bool assemble(const Vector &x, Vector &fun) = 0;

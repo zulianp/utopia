@@ -35,6 +35,8 @@ namespace utopia {
 
         virtual ~FEFunctionInterface() = default;
 
+        virtual bool value_and_min_j(const Vector_t &, Scalar_t &, Scalar_t &) const { return false; }
+
         bool apply(const Vector_t & /*x*/, Vector_t & /*hessian_times_x*/) const override {
             assert(false);
             Utopia::Abort("Implement me!");
@@ -204,11 +206,13 @@ namespace utopia {
             in.get("output_path", output_path_);
         }
 
-        bool value(const Vector_t & /*point*/, Scalar_t &value) const override {
-            // assert(false && "IMPLEMENT ME");
-            // value = std::numeric_limits<Scalar_t>::signaling_NaN();
-            value = -12345678;
-            return false;
+        bool value(const Vector_t &x, Scalar_t &v) const override {
+            Scalar_t min_j;
+            return value_and_min_j(x, v, min_j);
+        }
+
+        bool value_and_min_j(const Vector_t &x, Scalar_t &v, Scalar_t &min_j) const override {
+            return assembler()->energy(x, v, min_j);
         }
 
         inline const std::shared_ptr<OmniAssembler_t> &mass_matrix_assembler() const { return mass_matrix_assembler_; }

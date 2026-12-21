@@ -117,6 +117,7 @@ namespace utopia {
 
                 if (!solver.solve(*obs_fun, x)) {
                     space.comm().root_print("ContactApp[Warning] solver failed to converge!");
+                    return;
                 }
 
                 fun->update_IVP(x);

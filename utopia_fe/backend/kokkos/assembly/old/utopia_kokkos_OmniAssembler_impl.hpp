@@ -68,7 +68,9 @@
 // utopia/kokkos includes
 #include "utopia_kokkos_FE.hpp"
 
+#include <cmath>
 #include <functional>
+#include <limits>
 
 #ifdef UTOPIA_ENABLE_TINY_EXPR
 #include "utopia_kokkos_IncrementalForcingFunction.hpp"
@@ -490,13 +492,17 @@ namespace utopia {
                 }
             }
 
-            void update(const Vector &x) {
+            void update_field(const Vector &x) {
                 ensure_field();
 
                 assert(space);
                 utopia::Field<FunctionSpace> in("x", space, make_ref(const_cast<Vector &>(x)));
                 in.set_tensor_size(space->n_var());
                 convert_field(in, *x_field);
+            }
+
+            void update(const Vector &x) {
+                update_field(x);
 
                 for (auto &a_ptr : domain.assemblers) {
                     a_ptr->update(x_field);
@@ -597,13 +603,65 @@ namespace utopia {
                 return true;
             }
 
-            bool assemble_vector(Vector &vec) {
+            template <class Material>
+            bool energy(const Vector &x, const Material &material, Scalar &value, Scalar &min_j) {
+                constexpr int Dim = Material::Dim;
+                if (space->n_var() != Dim) return false;
+
+                // Trial states can invert elements. Do not call update(), which asserts positive determinants.
+                update_field(x);
+                Gradient<FE> F(domain.fe);
+                if (!domain.fe->empty()) {
+                    F.init(*x_field);
+                    F.add_identity();
+                    const typename Gradient<FE>::DetOp det(Dim, F.data());
+                    Kokkos::parallel_reduce(
+                        "Minimum deformation Jacobian",
+                        domain.fe->cell_qp_range(),
+                        UTOPIA_LAMBDA(int cell, int qp, Scalar &minimum) {
+                            const Scalar j = det(cell, qp);
+                            const Scalar safe_j = utopia::device::isfinite(j) ? j : Scalar(0);
+                            if (safe_j < minimum) minimum = safe_j;
+                        },
+                        Kokkos::Min<Scalar>(min_j));
+                }
+
+                min_j = x.comm().min(min_j);
+                if (min_j <= 0 || min_j == std::numeric_limits<Scalar>::max()) return false;
+
+                Scalar local_energy = 0;
+                if (!domain.fe->empty()) {
+                    const auto data = F.data();
+                    const auto measure = domain.fe->measure();
+                    Kokkos::parallel_reduce(
+                        "Strain energy",
+                        domain.fe->cell_qp_range(),
+                        UTOPIA_LAMBDA(int cell, int qp, Scalar &sum) {
+                            Scalar f[Dim * Dim];
+                            for (int i = 0; i < Dim * Dim; ++i) f[i] = data(cell, qp, i);
+                            material.value(f, measure(cell, qp), sum);
+                        },
+                        local_energy);
+                }
+
+                value = x.comm().sum(local_energy);
+                if (domain.assemblers.size() > 1 || !boundary.empty()) {
+                    // The load assemblers already include the minus sign in the residual.
+                    Vector load;
+                    if (!assemble_vector(load, domain.assemblers.front().get())) return false;
+                    value += dot(x, load);
+                }
+
+                return std::isfinite(value);
+            }
+
+            bool assemble_vector(Vector &vec, const FEAssembler_t *skip = nullptr) {
                 ensure_output(vec);
                 ensure_vector_accumulators();
                 zero_vector_accumulators();
 
                 for (auto &a_ptr : domain.assemblers) {
-                    if (a_ptr->is_vector()) {
+                    if (a_ptr.get() != skip && a_ptr->is_vector()) {
                         if (!a_ptr->assemble_vector()) {
                             assert(false);
                             return false;
@@ -798,6 +856,32 @@ namespace utopia {
 
         template <class FunctionSpace, class FE>
         OmniAssembler<FunctionSpace, FE>::~OmniAssembler() = default;
+
+        template <class FunctionSpace, class FE>
+        bool OmniAssembler<FunctionSpace, FE>::energy(const Vector &x, Scalar &value, Scalar &min_j) {
+            value = std::numeric_limits<Scalar>::infinity();
+            min_j = std::numeric_limits<Scalar>::max();
+            const auto &assemblers = impl_->domain.assemblers;
+            if (!impl_->domain.fe || assemblers.empty() || impl_->mode != ADD_MODE) return false;
+
+            // read() appends the dead loads after the single domain material.
+            for (std::size_t i = 1; i < assemblers.size(); ++i) {
+                if (dynamic_cast<ForcingFunction<FunctionSpace, FE> *>(assemblers[i].get())) continue;
+#ifdef UTOPIA_ENABLE_TINY_EXPR
+                if (dynamic_cast<IncrementalForcingFunction<FunctionSpace, FE> *>(assemblers[i].get())) continue;
+#endif
+                return false;
+            }
+
+            auto *material = assemblers.front().get();
+            if (auto *a = dynamic_cast<NeoHookeanOgden<FunctionSpace, FE, 3> *>(material)) {
+                return impl_->energy(x, a->material_, value, min_j);
+            }
+            if (auto *a = dynamic_cast<NeoHookeanOgden<FunctionSpace, FE, 2> *>(material)) {
+                return impl_->energy(x, a->material_, value, min_j);
+            }
+            return false;
+        }
 
         template <class FunctionSpace, class FE>
         bool OmniAssembler<FunctionSpace, FE>::assemble(const Vector &x, Matrix &matrix, Vector &fun) {

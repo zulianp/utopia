@@ -3,6 +3,10 @@
 
 #include "utopia_BoxConstraints.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
 #include "utopia_FEModelFunction.hpp"
 
 #include "utopia_polymorphic_QPSolver.hpp"
@@ -43,7 +47,11 @@ namespace utopia {
             return false;
         }
 
-        bool value(const Vector_t & /*point*/, Scalar_t & /*value*/) const override { return false; }
+        bool value(const Vector_t &x, Scalar_t &v) const override { return unconstrained_->value(x, v); }
+
+        bool value_and_min_j(const Vector_t &x, Scalar_t &v, Scalar_t &min_j) const override {
+            return unconstrained_->value_and_min_j(x, v, min_j);
+        }
 
         bool gradient(const Vector_t &x, Vector_t &g) const override { return unconstrained_->gradient(x, g); }
         bool hessian(const Vector_t &x, Matrix_t &H) const override { return unconstrained_->hessian(x, H); }
@@ -172,6 +180,7 @@ namespace utopia {
             in.get("inverse_diagonal_scaling", inverse_diagonal_scaling_);
             in.get("print_active_set", print_active_set_);
             in.get("damping", damping_);
+            in.get("line_search", line_search_);
             in.get("export_sqp_system", export_sqp_system_);
             // Pass the near null space (e.g., the rigid body modes) to the QP solver, e.g., for coarse spaces
             in.get("rigid_body_modes", rigid_body_modes_);
@@ -193,6 +202,22 @@ namespace utopia {
             ensure_qp_solver();
 
             BoxConstraints<Vector_t> box;
+            Scalar_t energy = 0;
+            if (line_search_) {
+                if (damping_ != 1 || inverse_diagonal_scaling_ || !(rescale_ > 0)) {
+                    x.comm().root_print("Line search requires unit damping, positive scaling and no left scaling.");
+                    return false;
+                }
+                // Lift prescribed displacements before testing energy on the free variables.
+                Vector_t lifted = x;
+                fun.apply_constraints(lifted);
+                Scalar_t min_j = 0;
+                if (!fun.value_and_min_j(lifted, energy, min_j) || !(min_j > 0) || !std::isfinite(energy)) {
+                    x.comm().root_print("No admissible initial potential for line search.");
+                    return false;
+                }
+                x = lifted;
+            }
 
             int max_material_iterations = this->max_it();
 
@@ -220,7 +245,6 @@ namespace utopia {
             }
 
             bool first = true;
-            int total_iter = 0;
             bool converged = false;
             for (int constraints_iter = 1; constraints_iter <= max_constraints_iterations_; ++constraints_iter) {
                 x_old = x;
@@ -228,8 +252,10 @@ namespace utopia {
 
                 bool material_converged = false;
                 converged = false;
-                for (int material_iter = 1; material_iter <= max_material_iterations; ++material_iter, ++total_iter) {
-                    fun.hessian_and_gradient(x, H, g);
+                for (int material_iter = 1; material_iter <= max_material_iterations;) {
+                    if (!fun.hessian_and_gradient(x, H, g)) {
+                        return false;
+                    }
 
                     if (g.has_nan_or_inf()) {
                         fun.space()->write("NaN.e", x);
@@ -248,6 +274,7 @@ namespace utopia {
                     fun.space()->apply_constraints(x, 1, g);
                     fun.space()->apply_constraints(H);
 
+                    const bool check_modes = first && this->verbose();
                     if (first) {
                         // fun.space()->apply_constraints(H, g);
                         first = false;
@@ -264,9 +291,8 @@ namespace utopia {
                         qp_solver_->set_selection(selection);
                     }
 
-                    bool qp_solver_converged = false;
-
-                    if (fun.has_transformation()) {
+                    const bool transformed = fun.has_transformation();
+                    if (transformed) {
                         fun.transform(H, H_c);
                         fun.transform(g, g_c);
 
@@ -322,7 +348,7 @@ namespace utopia {
                                 if (!modes_c_[m]) modes_c_[m] = std::make_shared<Vector_t>();
                                 fun.transform_displacement(*modes_[m], *modes_c_[m]);
 
-                                if (this->verbose() && total_iter == 0) {
+                                if (check_modes) {
                                     Vector_t back;
                                     fun.inverse_transform(*modes_c_[m], back);
                                     back -= *modes_[m];
@@ -331,7 +357,7 @@ namespace utopia {
                                 }
                             }
 
-                            if (this->verbose() && total_iter == 0) {
+                            if (check_modes) {
                                 std::stringstream ss;
                                 ss << "Rigid body modes: max relative error of the transformation " << max_error << "\n";
                                 x.comm().root_print(ss.str());
@@ -339,31 +365,6 @@ namespace utopia {
 
                             qp_solver_->set_near_null_space(modes_c_);
                         }
-
-                        qp_solver_converged = qp_solver_->solve(H_c, g_c, increment_c);
-
-                        if (damping_ != 1) {
-                            increment_c *= damping_;
-                        }
-
-                        if (print_active_set_) {
-                            // Count active nodes
-                            auto count_a = box.count_active(increment_c, 1e-16);
-                            if (increment.comm().rank() == 0) {
-                                utopia::out() << "Active dofs: " << count_a << "\n";
-                            }
-                        }
-
-                        fun.inverse_transform(increment_c, increment);
-
-                        if (box.upper_bound()) {
-                            *box.upper_bound() -= increment_c;
-                        }
-
-                        if (box.lower_bound()) {
-                            *box.lower_bound() -= increment_c;
-                        }
-
                     } else {
                         increment.set(0.0);
 
@@ -375,42 +376,47 @@ namespace utopia {
                         }
 
                         if (!modes_.empty()) qp_solver_->set_near_null_space(modes_);
-
-                        qp_solver_converged = qp_solver_->solve(H, g, increment);
-
-                        if (print_active_set_) {
-                            // Count active nodes
-                            auto count_a = box.count_active(increment, 1e-16);
-                            if (increment.comm().rank() == 0) {
-                                utopia::out() << "Active dofs: " << count_a << "\n";
-                            }
-                        }
-
-                        if (box.upper_bound()) {
-                            *box.upper_bound() -= increment;
-                        }
-
-                        if (box.lower_bound()) {
-                            *box.lower_bound() -= increment;
-                        }
                     }
 
-                    x += increment;
-
-                    if (!qp_solver_converged) {
-                        assert(false);
-                        utopia::err() << "BoxConstrainedFEFunctionSolver[Error] unable to solve QP problem "
-                                         "terminating solution process\n";
+                    auto &step = transformed ? increment_c : increment;
+                    if (!qp_solver_->solve(transformed ? H_c : H, transformed ? g_c : g, step)) {
+                        x.comm().root_print("BoxConstrainedFEFunctionSolver: unable to solve QP");
                         return false;
                     }
+                    if (transformed) {
+                        if (damping_ != 1) increment_c *= damping_;
+                        fun.inverse_transform(increment_c, increment);
+                    }
+                    Scalar_t curvature = 0;
+                    if (!fun.is_linear() || line_search_) curvature = dot(increment, H * increment);
+                    Scalar_t alpha = 1;
+                    if (line_search_) {
+                        if (!std::isfinite(curvature) || curvature < 0) {
+                            x.comm().root_print("Invalid curvature for line search.");
+                            return false;
+                        }
+                        const Scalar_t work = dot(g, increment);
+                        const Scalar_t slope = -work / rescale_;
+                        const Scalar_t credit = feasibility_credit(box, step, slope + curvature / rescale_);
+                        if (!backtrack(fun, x, increment, slope, credit, energy, alpha)) return false;
+                        increment *= alpha;
+                        if (transformed) increment_c *= alpha;
+                    }
+
+                    if (print_active_set_) {
+                        const auto count = box.count_active(step, 1e-16);
+                        if (x.comm().rank() == 0) utopia::out() << "Active dofs: " << count << "\n";
+                    }
+
+                    if (box.upper_bound()) *box.upper_bound() -= step;
+                    if (box.lower_bound()) *box.lower_bound() -= step;
+                    x += increment;
 
                     if (fun.is_linear()) {
-                        material_converged = qp_solver_converged;
+                        material_converged = true;
                     } else {
-                        Scalar_t material_inc_norm_A = std::sqrt(dot(increment, H * increment));
-
-                        // Make sure that we do not consider the damping params when checking for convergence
-                        material_inc_norm_A /= damping_;
+                        // Test the undamped step so backtracking cannot cause false convergence.
+                        const Scalar_t material_inc_norm_A = std::sqrt(curvature) / damping_;
 
                         if (this->verbose()) {
                             const Scalar_t material_inc_norm_2 = norm2(increment);
@@ -423,6 +429,7 @@ namespace utopia {
                             break;
                         }
                     }
+                    ++material_iter;
                 }
 
                 Scalar_t x_diff_norm_A = std::sqrt(dot((x_old - x), H * (x_old - x)));
@@ -437,13 +444,17 @@ namespace utopia {
                 }
 
                 converged = this->check_convergence(constraints_iter, 1, 1, x_diff_norm_A);
+                if (converged && this->solution_status().reason == ConvergenceReason::DIVERGED_MAX_IT) {
+                    x.comm().root_print("BoxConstrainedFEFunctionSolver: contact iteration limit exceeded");
+                    return false;
+                }
                 if (converged) {
                     // Consider material convergence for overall convergence check
                     converged = material_converged;
                 }
 
-                if (converged && this->verbose()) {
-                    x.comm().root_print("Converged!");
+                if (converged) {
+                    if (this->verbose()) x.comm().root_print("Converged!");
                     break;
                 }
 
@@ -453,6 +464,7 @@ namespace utopia {
                 }
             }
 
+            if (!converged) x.comm().root_print("BoxConstrainedFEFunctionSolver: contact solve did not converge");
             return converged;
         }
 
@@ -463,6 +475,7 @@ namespace utopia {
     public:
         int max_constraints_iterations_{10};
         Scalar_t damping_{1};
+        bool line_search_{false};
         Scalar_t material_iter_tol_{1e-6};
         Scalar_t rescale_{1};
         bool inverse_diagonal_scaling_{false};
@@ -472,6 +485,71 @@ namespace utopia {
         bool affine_modes_{false};
         std::vector<std::shared_ptr<Vector_t>> modes_, modes_c_;
 
+    private:
+        // A freshly linearized contact may exclude the current point. A feasible QP
+        // direction can then increase the energy. Use the infinity norm of the box
+        // violation as a penalty. Along the segment its decrease is at least alpha
+        // times the decrease at the endpoint, by convexity. Choose the penalty weight
+        // so the merit slope is at most -p^T H p, without dividing by tiny violations.
+        static Scalar_t feasibility_credit(const BoxConstraints<Vector_t> &box, const Vector_t &step,
+                                           const Scalar_t target) {
+            if (target <= 0) return 0;
+            Scalar_t before = 0, after = 0;
+            if (box.upper_bound()) {
+                const Scalar_t smallest = min(*box.upper_bound());
+                const Scalar_t violation = max(step - *box.upper_bound());
+                before = std::max(before, -smallest);
+                after = std::max(after, violation);
+            }
+            if (box.lower_bound()) {
+                const Scalar_t largest = max(*box.lower_bound());
+                const Scalar_t violation = max(*box.lower_bound() - step);
+                before = std::max(before, largest);
+                after = std::max(after, violation);
+            }
+            return before > after ? target : 0;
+        }
+
+        bool backtrack(Function_t &fun,
+                       const Vector_t &x,
+                       const Vector_t &p,
+                       const Scalar_t slope,
+                       const Scalar_t credit,
+                       Scalar_t &energy,
+                       Scalar_t &alpha) const {
+            const Scalar_t tol = 64 * std::numeric_limits<Scalar_t>::epsilon() * (1 + std::abs(energy));
+            const Scalar_t merit_slope = slope - credit;
+            if (!std::isfinite(merit_slope) || merit_slope > tol) {
+                x.comm().root_print("Line search requires a descent direction.");
+                return false;
+            }
+
+            Vector_t trial;
+            for (int n = 1; n <= 20; ++n, alpha *= 0.5) {
+                trial = x + alpha * p;
+                Scalar_t v = 0, min_j = 0;
+                const bool ok = fun.value_and_min_j(trial, v, min_j);
+                const bool valid = ok && min_j > 0 && std::isfinite(v);
+                const bool accept = valid && v - energy <= alpha * (credit + 1e-4 * merit_slope) + tol;
+                if (this->verbose() && !x.comm().rank()) {
+                    utopia::out() << "Line search: alpha=" << alpha << " min_J=" << min_j << " evaluations=" << n
+                                  << " accepted=" << accept;
+                    if (valid) {
+                        utopia::out() << " energy=" << energy << " change=" << v - energy << " slope=" << slope
+                                      << " credit=" << credit;
+                    }
+                    utopia::out() << "\n";
+                }
+                if (accept) {
+                    energy = v;
+                    return true;
+                }
+            }
+            x.comm().root_print("Line search exhausted without an admissible Armijo step.");
+            return false;
+        }
+
+    public:
         // FIXME move somewhere else
         static void register_fe_solvers() {
             using MonotoneSemiGeometricMultigrid = utopia::MonotoneSemiGeometricMultigrid<FunctionSpace>;
